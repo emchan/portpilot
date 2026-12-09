@@ -81,10 +81,68 @@ add_rocm_repo() {
   rm -f "${tmp_deb}"
 
   log "Adding ROCm repositories (amdgpu-install --usecase=rocm) ..."
-  amdgpu-install --usecase=rocm --no-dkms -y || {
-    warn "amdgpu-install with --no-dkms failed. Retrying without --no-dkms flag..."
-    amdgpu-install --usecase=rocm -y
-  }
+  local out rc
+  out="$(amdgpu-install --usecase=rocm --no-dkms -y 2>&1)"; rc=$?
+  echo "$out"
+  if echo "$out" | grep -qiE "Bar size smaller than needed for binary header|All AMD devices failed IP discovery|No AMD GPU detected for auto-detection"; then
+    echo "" >&2
+    echo "WARNING/ERROR indicators from amdgpu-install:" >&2
+    echo "  - Bar size smaller than needed for binary header (or similar)" >&2
+    echo "  - All AMD devices failed IP discovery / No AMD GPU detected for auto-detection" >&2
+    echo "" >&2
+    echo "Common fixes in BIOS/UEFI:" >&2
+    echo "  1. Enable \"Above 4G Decoding\"" >&2
+    echo "  2. Enable \"Resizable BAR\" (Re-Size BAR) if available" >&2
+    echo "  3. Disable \"Compatibility Support Module\" (CSM) / use UEFI mode" >&2
+    echo "" >&2
+    local fb="${FALLBACK_GENERIC_ROCM:-}"
+    if [[ -n "${fb}" ]]; then
+      case "${fb,,}" in
+        y|yes|1|true) warn "FALLBACK_GENERIC_ROCM=${fb} set; continuing with generic ROCm install despite warnings." ;;
+        n|no|0|false) die "Aborting due to BAR/IP-discovery warnings (FALLBACK_GENERIC_ROCM=${fb}). Fix BIOS/UEFI and reboot, then re-run." ;;
+        *) warn "Unknown FALLBACK_GENERIC_ROCM='${fb}', treating as no."; fb="" ;;
+      esac
+    fi
+    if [[ -z "${fb}" ]]; then
+      if [[ -t 0 ]]; then
+        read -r -p "Continue with a generic ROCm install anyway? [y/N] " ans
+        case "${ans,,}" in
+          y|yes) warn "Continuing with generic ROCm install as requested (may not work correctly)." ;;
+          *) die "Aborting. Fix BIOS/UEFI settings and reboot, then re-run this script." ;;
+        esac
+      else
+        die "Non-interactive session and BAR/IP-discovery warnings detected. Re-run interactively or set FALLBACK_GENERIC_ROCM=yes to force generic install (not recommended)."
+      fi
+    fi
+  fi
+  if [[ $rc -ne 0 ]]; then
+    warn "amdgpu-install with --no-dkms failed (rc=$rc). Retrying without --no-dkms flag..."
+    out="$(amdgpu-install --usecase=rocm -y 2>&1)"; rc=$?
+    echo "$out"
+    if echo "$out" | grep -qiE "Bar size smaller than needed for binary header|All AMD devices failed IP discovery|No AMD GPU detected for auto-detection"; then
+      echo "" >&2
+      echo "WARNING/ERROR indicators from amdgpu-install (retry):" >&2
+      echo "Common fixes in BIOS/UEFI: enable Above 4G Decoding, enable Resizable BAR, disable CSM." >&2
+      local fb2="${FALLBACK_GENERIC_ROCM:-}"
+      if [[ -n "${fb2}" ]]; then
+        case "${fb2,,}" in
+          y|yes|1|true) warn "FALLBACK_GENERIC_ROCM=${fb2} set; continuing despite warnings." ;;
+          *) die "Aborting due to BAR/IP-discovery warnings. Fix BIOS/UEFI and reboot, then re-run." ;;
+        esac
+      elif [[ -t 0 ]]; then
+        read -r -p "Continue with a generic ROCm install anyway? [y/N] " ans
+        case "${ans,,}" in
+          y|yes) warn "Continuing with generic ROCm install as requested." ;;
+          *) die "Aborting. Fix BIOS/UEFI settings and reboot, then re-run this script." ;;
+        esac
+      else
+        die "Non-interactive session with BAR/IP-discovery warnings. Set FALLBACK_GENERIC_ROCM=yes to force, or fix BIOS/UEFI and re-run."
+      fi
+    fi
+    if [[ $rc -ne 0 ]]; then
+      die "amdgpu-install failed with rc=$rc"
+    fi
+  fi
 }
 
 install_rocm_packages() {
