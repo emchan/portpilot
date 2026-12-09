@@ -20,23 +20,30 @@ die() { printf '\n[ERROR] %s\n' "$*" >&2; exit 1; }
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Mirror all output (stdout+stderr) to a log file while keeping it on screen.
-# Default: /var/log/install_rocm.log as root, ${TMPDIR:-/tmp}/install_rocm.log
-# otherwise. Override with ROCM_INSTALL_LOG=/path/to/file.
+# Default: ./install_rocm.log in the current directory (falls back to
+# ${TMPDIR:-/tmp}). Override with ROCM_INSTALL_LOG=/path/to/file.
 LOG_FILE=""
 setup_logging() {
-  LOG_FILE="${ROCM_INSTALL_LOG:-}"
-  if [[ -z "${LOG_FILE}" ]]; then
-    if [[ "${EUID}" -eq 0 ]]; then
-      LOG_FILE="/var/log/install_rocm.log"
-    else
-      LOG_FILE="${TMPDIR:-/tmp}/install_rocm.log"
-    fi
-  fi
+  # ROCM_INSTALL_LOG=none disables the log mirror (live terminal output only).
+  case "${ROCM_INSTALL_LOG:-}" in
+    none|off)
+      LOG_FILE=""
+      return 0
+      ;;
+  esac
+
+  LOG_FILE="${ROCM_INSTALL_LOG:-${PWD}/install_rocm.log}"
 
   if ! mkdir -p "$(dirname "${LOG_FILE}")" 2>/dev/null || ! touch "${LOG_FILE}" 2>/dev/null; then
-    printf '\n[WARN] Cannot write install log at %s; continuing without logging.\n' "${LOG_FILE}" >&2
-    LOG_FILE=""
-    return 0
+    local fallback="${TMPDIR:-/tmp}/install_rocm.log"
+    if mkdir -p "$(dirname "${fallback}")" 2>/dev/null && touch "${fallback}" 2>/dev/null; then
+      printf '\n[WARN] Cannot write install log at %s; using %s instead.\n' "${LOG_FILE}" "${fallback}" >&2
+      LOG_FILE="${fallback}"
+    else
+      printf '\n[WARN] Cannot write install log; continuing without logging.\n' >&2
+      LOG_FILE=""
+      return 0
+    fi
   fi
 
   # The script normally runs as root (sudo). Make sure the invoking user can
@@ -47,6 +54,19 @@ setup_logging() {
   fi
 
   exec > >(tee -a "${LOG_FILE}") 2>&1
+
+  # Piping through tee makes child processes non-TTY, so apt/dpkg/curl/git
+  # block-buffer their output and long runs can look silent. If stdbuf is
+  # available, propagate its line-buffering environment to children so output
+  # appears more promptly while still being logged.
+  if command -v stdbuf >/dev/null 2>&1; then
+    local stdbuf_preload
+    stdbuf_preload="$(stdbuf -oL -eL printenv LD_PRELOAD 2>/dev/null || true)"
+    if [[ -n "${stdbuf_preload}" ]]; then
+      export _STDBUF_O=L _STDBUF_E=L
+      export LD_PRELOAD="${stdbuf_preload}${LD_PRELOAD:+:${LD_PRELOAD}}"
+    fi
+  fi
 
   printf '\n============================================================\n'
   printf ' install_rocm.sh started: %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')"
@@ -227,12 +247,11 @@ purge_existing_rocm() {
     log "No ROCm packages found via dpkg; skipping package purge."
   fi
 
-  # Remove leftover install trees, repos and keyrings so the next install is clean.
+  # Remove leftover install trees so the next install is clean. The AMDGPU/ROCm
+  # apt repo lists and keyring are shipped by the amdgpu-install package, so
+  # they are kept here (removing them breaks the next install).
   local leftover
-  for leftover in /opt/rocm /opt/rocm-* /etc/apt/sources.list.d/rocm.list \
-                  /etc/apt/sources.list.d/amdgpu.list \
-                  /etc/apt/sources.list.d/amdgpu-proprietary.list \
-                  /etc/apt/keyrings/rocm.gpg /etc/apt/keyrings/amdgpu.gpg; do
+  for leftover in /opt/rocm /opt/rocm-*; do
     if [[ -e "${leftover}" ]]; then
       warn "Removing leftover: ${leftover}"
       rm -rf "${leftover}" 2>&1 || sudo rm -rf "${leftover}" 2>&1 || warn "Could not remove ${leftover}; remove manually if needed."
@@ -631,34 +650,60 @@ add_rocm_repo() {
   tmp_deb="/tmp/amdgpu-install_latest_noble.deb"
   curl -fsSL -o "${tmp_deb}" "${noble_dir}/${amdgpu_deb}"
   apt-get install -y "${tmp_deb}"
+
+  # A previous purge (or manual cleanup) may have removed the AMDGPU/ROCm apt
+  # repo lists and keyring that the amdgpu-install package ships. Without them
+  # apt cannot find any amdrocm/rocm packages, so restore missing conffiles.
+  if [[ ! -f /etc/apt/sources.list.d/amdgpu.list || ! -f /etc/apt/sources.list.d/rocm.list || ! -f /etc/apt/keyrings/amdgpu.gpg ]]; then
+    warn "AMDGPU apt repo configuration is incomplete (missing amdgpu.list/rocm.list/amdgpu.gpg); restoring from the amdgpu-install package..."
+    apt-get install --reinstall -y "${tmp_deb}" || true
+    # apt/dpkg keep a conffile that was deleted as "removed by user" on a plain
+    # reinstall; --force-confmiss explicitly restores missing conffiles.
+    if [[ ! -f /etc/apt/sources.list.d/amdgpu.list || ! -f /etc/apt/sources.list.d/rocm.list || ! -f /etc/apt/keyrings/amdgpu.gpg ]]; then
+      dpkg -i --force-confmiss "${tmp_deb}" \
+        || warn "Could not restore the AMDGPU repo configuration; ROCm package installation may fail."
+    fi
+  fi
   rm -f "${tmp_deb}"
+  apt-get update || warn "apt-get update reported an error after (re)configuring the AMDGPU repositories."
+  if [[ -f /etc/apt/sources.list.d/amdgpu.list && -f /etc/apt/sources.list.d/rocm.list ]]; then
+    log "AMDGPU/ROCm apt repositories configured."
+  else
+    warn "AMDGPU/ROCm apt repositories are still missing; amdgpu-install will likely fail."
+  fi
 
   log "Adding ROCm repositories (amdgpu-install --usecase=rocm) ..."
 
   # On APUs/iGPUs, AMD recommends targeting the actual gfx version instead of
   # the generic packages (the iGPU IP-discovery limitation). Ask first;
   # GFX_OVERRIDE=yes|no and GFX_OVERRIDE_TARGET control it non-interactively.
+  # The targeted meta-package (amdrocm-<target>) is not published by every
+  # repo, so only offer the override when apt can actually resolve it.
   local gfx_args=()
   local gfx_target="${GFX_OVERRIDE_TARGET:-gfx1103}"
   if is_apu_igpu; then
-    local use_gfx_override=1
-    case "${GFX_OVERRIDE:-}" in
-      y|yes|1|true) use_gfx_override=1 ;;
-      n|no|0|false) use_gfx_override=0 ;;
-      *)
-        if [[ -t 0 ]]; then
-          read -r -p "AMD APU/iGPU detected. Install with the ${gfx_target} override (amdgpu-install --gfxversion=${gfx_target}) instead of generic ROCm packages? [Y/n] " ans
-          case "${ans,,}" in
-            n|no) use_gfx_override=0 ;;
-          esac
-        fi
-        ;;
-    esac
-    if [[ "${use_gfx_override}" -eq 1 ]]; then
-      warn "Using --gfxversion=${gfx_target} for ROCm packages (set GFX_OVERRIDE=no to disable)."
-      gfx_args=(--gfxversion="${gfx_target}")
+    if ! apt-cache show "amdrocm-${gfx_target}" >/dev/null 2>&1; then
+      warn "amdrocm-${gfx_target} is not published by the configured repositories; using the generic ROCm package set instead."
     else
-      warn "Using generic ROCm packages (gfx override disabled)."
+      local use_gfx_override=1
+      case "${GFX_OVERRIDE:-}" in
+        y|yes|1|true) use_gfx_override=1 ;;
+        n|no|0|false) use_gfx_override=0 ;;
+        *)
+          if [[ -t 0 ]]; then
+            read -r -p "AMD APU/iGPU detected. Install with the ${gfx_target} override (amdgpu-install --gfxversion=${gfx_target}) instead of generic ROCm packages? [Y/n] " ans
+            case "${ans,,}" in
+              n|no) use_gfx_override=0 ;;
+            esac
+          fi
+          ;;
+      esac
+      if [[ "${use_gfx_override}" -eq 1 ]]; then
+        warn "Using --gfxversion=${gfx_target} for ROCm packages (set GFX_OVERRIDE=no to disable)."
+        gfx_args=(--gfxversion="${gfx_target}")
+      else
+        warn "Using generic ROCm packages (gfx override disabled)."
+      fi
     fi
   fi
 
@@ -699,12 +744,14 @@ add_rocm_repo() {
   fi
   if [[ $rc -ne 0 ]]; then
     if [[ "${#gfx_args[@]}" -gt 0 ]]; then
-      warn "amdgpu-install with --gfxversion=${gfx_target} failed (rc=$rc). Retrying with generic ROCm packages..."
+      warn "amdgpu-install with --gfxversion=${gfx_target} failed (rc=$rc). Retrying with generic ROCm packages (--no-dkms)..."
+      rc=0
+      out="$(amdgpu-install --usecase=rocm --no-dkms -y 2>&1)" || rc=$?
     else
       warn "amdgpu-install with --no-dkms failed (rc=$rc). Retrying without --no-dkms flag..."
+      rc=0
+      out="$(amdgpu-install --usecase=rocm -y 2>&1)" || rc=$?
     fi
-    rc=0
-    out="$(amdgpu-install --usecase=rocm -y 2>&1)" || rc=$?
     echo "$out"
     if echo "$out" | grep -qiE "Bar size smaller than needed for binary header|All AMD devices failed IP discovery|No AMD GPU detected for auto-detection"; then
       echo "" >&2
