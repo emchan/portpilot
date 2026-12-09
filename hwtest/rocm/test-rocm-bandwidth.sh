@@ -304,7 +304,7 @@ test_cpu_gpu() {
     info "For full/custom runs, see: ${rbt} --help"
   else
     warn "rocBandwidthTest not installed."
-    info "Install it via your package manager if available (e.g. run ./install_rocm_bandwidth.sh)."
+    info "Install it via your package manager if available (e.g. run ./install_bandwidth_package.sh)."
     RES_CPUGPU="not tested (rocBandwidthTest missing; VRAM~${vram_mib}MiB)"
   fi
 }
@@ -371,7 +371,7 @@ print_footer() {
 - CPU-CPU is a host memory copy/read benchmark (tool-dependent).
 - CPU-GPU tests in this script attempt rocBandwidthTest around GPU dedicated VRAM size (at ~90% of reported VRAM) and above it (~1.5x) when the tool supports size flags; otherwise only default run is done.
 - GPU-GPU (D2D/P2P) is not meaningful on a single GPU/agent; rocBandwidthTest is required for accurate numbers.
-- Install rocBandwidthTest via ./install_rocm_bandwidth.sh if packages exist in your ROCm repos.
+- Install rocBandwidthTest via ./install_bandwidth_package.sh if packages exist in your ROCm repos.
 - Reboot after ROCm install; ensure user is in video/render groups; verify with rocm-smi/rocminfo.
 MSG
 }

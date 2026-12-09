@@ -11,7 +11,7 @@ set -euo pipefail
 # Notes:
 # - Package names vary by ROCm release and distro. This script tries common names.
 # - Requires ROCm repositories to be configured (e.g. via amdgpu-install).
-# - Run as root: sudo bash ./install_rocm_bandwidth.sh
+# - Run as root: sudo bash ./install_bandwidth_package.sh
 
 log() { printf '\n==> %s\n' "$*"; }
 warn() { printf '\n[WARN] %s\n' "$*" >&2; }
@@ -19,7 +19,7 @@ die() { printf '\n[ERROR] %s\n' "$*" >&2; exit 1; }
 
 require_root() {
   if [[ "${EUID}" -ne 0 ]]; then
-    die "Please run as root (e.g. sudo bash ./install_rocm_bandwidth.sh)"
+    die "Please run as root (e.g. sudo bash ./install_bandwidth_package.sh)"
   fi
 }
 
@@ -192,9 +192,9 @@ build_rocbandwidthtest_from_source() {
       fi
     fi
     if [[ -n "${branch}" ]]; then
-      GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "${branch}" "${repo_url}" "${src_dir}" || die "git clone failed. Tried: ${repo_url} (branch ${branch}). Fix: set ROCBWTEST_REPO to a valid repo URL, or place source at ${src_dir} with a .git or CMakeLists.txt and re-run. Example: ROCBWTEST_REPO=https://github.com/ROCm/rocm_bandwidth_test.git sudo -E bash ./install_rocm_bandwidth.sh"
+      GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "${branch}" "${repo_url}" "${src_dir}" || die "git clone failed. Tried: ${repo_url} (branch ${branch}). Fix: set ROCBWTEST_REPO to a valid repo URL, or place source at ${src_dir} with a .git or CMakeLists.txt and re-run. Example: ROCBWTEST_REPO=https://github.com/ROCm/rocm_bandwidth_test.git sudo -E bash ./install_bandwidth_package.sh"
     else
-      GIT_TERMINAL_PROMPT=0 git clone --depth 1 "${repo_url}" "${src_dir}" || die "git clone failed. Tried: ${repo_url}. Fix: set ROCBWTEST_REPO to a valid repo URL (some ROCm versions use different repos), or clone manually into ${src_dir} and re-run. Example: ROCBWTEST_REPO=https://github.com/ROCm/rocm_bandwidth_test.git sudo -E bash ./install_rocm_bandwidth.sh"
+      GIT_TERMINAL_PROMPT=0 git clone --depth 1 "${repo_url}" "${src_dir}" || die "git clone failed. Tried: ${repo_url}. Fix: set ROCBWTEST_REPO to a valid repo URL (some ROCm versions use different repos), or clone manually into ${src_dir} and re-run. Example: ROCBWTEST_REPO=https://github.com/ROCm/rocm_bandwidth_test.git sudo -E bash ./install_bandwidth_package.sh"
     fi
   fi
 

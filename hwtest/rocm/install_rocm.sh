@@ -17,6 +17,45 @@ log() { printf '\n==> %s\n' "$*"; }
 warn() { printf '\n[WARN] %s\n' "$*" >&2; }
 die() { printf '\n[ERROR] %s\n' "$*" >&2; exit 1; }
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Mirror all output (stdout+stderr) to a log file while keeping it on screen.
+# Default: /var/log/install_rocm.log as root, ${TMPDIR:-/tmp}/install_rocm.log
+# otherwise. Override with ROCM_INSTALL_LOG=/path/to/file.
+LOG_FILE=""
+setup_logging() {
+  LOG_FILE="${ROCM_INSTALL_LOG:-}"
+  if [[ -z "${LOG_FILE}" ]]; then
+    if [[ "${EUID}" -eq 0 ]]; then
+      LOG_FILE="/var/log/install_rocm.log"
+    else
+      LOG_FILE="${TMPDIR:-/tmp}/install_rocm.log"
+    fi
+  fi
+
+  if ! mkdir -p "$(dirname "${LOG_FILE}")" 2>/dev/null || ! touch "${LOG_FILE}" 2>/dev/null; then
+    printf '\n[WARN] Cannot write install log at %s; continuing without logging.\n' "${LOG_FILE}" >&2
+    LOG_FILE=""
+    return 0
+  fi
+
+  # The script normally runs as root (sudo). Make sure the invoking user can
+  # still read the log afterwards, and hand it to them when possible.
+  chmod 0644 "${LOG_FILE}" 2>/dev/null || true
+  if [[ -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+    chown "${SUDO_UID}:${SUDO_GID}" "${LOG_FILE}" 2>/dev/null || true
+  fi
+
+  exec > >(tee -a "${LOG_FILE}") 2>&1
+
+  printf '\n============================================================\n'
+  printf ' install_rocm.sh started: %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')"
+  printf ' command: %s\n' "$*"
+  printf ' user: %s (EUID=%s)\n' "$(id -un 2>/dev/null || echo unknown)" "${EUID}"
+  printf ' log: %s (appending)\n' "${LOG_FILE}"
+  printf '============================================================\n'
+}
+
 require_root() {
   if [[ "${EUID}" -ne 0 ]]; then
     die "Please run as root (e.g. sudo bash ./install_rocm.sh)"
@@ -43,12 +82,106 @@ check_ubuntu_noble() {
   log "Detected OS: ${PRETTY_NAME:-unknown}"
 }
 
+show_system_info() {
+  log "Detected system configuration:"
+
+  if [[ -r /proc/cpuinfo ]]; then
+    local cpu_vendor="" cpu_model="" cpu_count="?"
+    cpu_vendor="$(grep -m1 '^vendor_id' /proc/cpuinfo | sed 's/^[^:]*:[[:space:]]*//' || true)"
+    cpu_model="$(grep -m1 '^model name' /proc/cpuinfo | sed 's/^[^:]*:[[:space:]]*//' || true)"
+    cpu_count="$(nproc --all 2>/dev/null || grep -c '^processor' /proc/cpuinfo || echo '?')"
+    if [[ -n "$cpu_model" ]]; then
+      echo "  CPU: ${cpu_model} (${cpu_vendor:-unknown vendor}), ${cpu_count} logical CPU(s)"
+    else
+      echo "  CPU: ${cpu_vendor:-unknown vendor}, ${cpu_count} logical CPU(s)"
+    fi
+  else
+    warn "/proc/cpuinfo not found; cannot detect CPU."
+  fi
+
+  if [[ -r /proc/meminfo ]]; then
+    local mem_total
+    mem_total="$(awk '/^MemTotal:/{printf "%.1f GiB", $2/1024/1024}' /proc/meminfo)"
+    if [[ -n "$mem_total" ]]; then
+      echo "  Memory: ${mem_total}"
+    fi
+  fi
+
+  echo "  Kernel: $(uname -srm)"
+
+  if command -v systemd-detect-virt >/dev/null 2>&1; then
+    local virt
+    virt="$(systemd-detect-virt 2>/dev/null || true)"
+    if [[ -n "$virt" && "$virt" != "none" ]]; then
+      echo "  Virtualization: ${virt}"
+    fi
+  fi
+}
+
 show_gpu_info() {
   log "Detected GPU(s) (lspci):"
   if command -v lspci >/dev/null 2>&1; then
     lspci -nn | grep -Ei 'vga|3d|display' || true
   else
     warn "lspci not found; install pciutils if you want GPU listing."
+  fi
+
+  # Per-device AMD display details from sysfs (BAR0 aperture, placement, ReBAR).
+  local d vendor class bdf bar0_start bar0_end bar0_size above4g resize
+  local amd_display_count=0
+  for d in /sys/bus/pci/devices/*; do
+    [[ -r "$d/vendor" && -r "$d/class" ]] || continue
+    vendor="$(cat "$d/vendor" 2>/dev/null || true)"
+    class="$(cat "$d/class" 2>/dev/null || true)"
+    [[ "$vendor" == "0x1002" && "$class" == 0x03* ]] || continue
+    amd_display_count=$((amd_display_count + 1))
+
+    bdf="$(basename "$d")"
+    bar0_start="" bar0_end="" bar0_size="" above4g="no" resize="no"
+    if [[ -r "$d/resource" ]]; then
+      read -r bar0_start bar0_end _ < "$d/resource" || true
+      if [[ -n "${bar0_start:-}" && -n "${bar0_end:-}" ]]; then
+        bar0_size=$(( bar0_end - bar0_start + 1 ))
+      fi
+    fi
+    if [[ -n "${bar0_start:-}" ]]; then
+      if (( bar0_start > 0xFFFFFFFF )); then
+        above4g="yes"
+      fi
+    fi
+    if [[ -e "$d/resource0_resize" ]]; then
+      resize="yes ($(cat "$d/resource0_resize" 2>/dev/null || echo present))"
+    fi
+
+    if is_apu_igpu; then
+      if [[ "$amd_display_count" -eq 1 ]]; then
+        echo "  ${bdf} (device $(cat "$d/device" 2>/dev/null || echo "?")): integrated GPU (iGPU/APU)"
+      else
+        echo "  ${bdf} (device $(cat "$d/device" 2>/dev/null || echo "?")): AMD GPU (APU system: iGPU and/or dGPU)"
+      fi
+    else
+      echo "  ${bdf} (device $(cat "$d/device" 2>/dev/null || echo "?")): discrete GPU (dGPU)"
+    fi
+    if [[ -n "${bar0_size:-}" ]]; then
+      echo "    BAR0=$(( bar0_size / 1024 / 1024 )) MiB, BAR0 above 4G: ${above4g}, resizable BAR: ${resize}"
+    else
+      echo "    BAR0 size unknown, BAR0 above 4G: ${above4g}, resizable BAR: ${resize}"
+    fi
+  done
+
+  if is_apu_igpu; then
+    log "Known issues for AMD APU/iGPU (e.g. Radeon 780M / gfx1103):"
+    cat <<'MSG'
+  - "Bar size smaller than needed for binary header" can appear even with
+    Above 4G Decoding / Resizable BAR enabled: the iGPU reports its UMA frame
+    buffer as VRAM, which cannot fit in its fixed BAR0 aperture.
+  - Resizable BAR does not enlarge an integrated GPU's BAR.
+  - ROCm support for iGPUs varies by ROCm version and kernel.
+  - If rocminfo already lists the GPU, continue with FALLBACK_GENERIC_ROCM=yes,
+    or use amdgpu-install --gfxversion=<target> (e.g. gfx1103) directly.
+MSG
+  elif [[ "$amd_display_count" -gt 0 ]]; then
+    log "AMD discrete GPU detected."
   fi
 }
 
@@ -501,8 +634,37 @@ add_rocm_repo() {
   rm -f "${tmp_deb}"
 
   log "Adding ROCm repositories (amdgpu-install --usecase=rocm) ..."
+
+  # On APUs/iGPUs, AMD recommends targeting the actual gfx version instead of
+  # the generic packages (the iGPU IP-discovery limitation). Ask first;
+  # GFX_OVERRIDE=yes|no and GFX_OVERRIDE_TARGET control it non-interactively.
+  local gfx_args=()
+  local gfx_target="${GFX_OVERRIDE_TARGET:-gfx1103}"
+  if is_apu_igpu; then
+    local use_gfx_override=1
+    case "${GFX_OVERRIDE:-}" in
+      y|yes|1|true) use_gfx_override=1 ;;
+      n|no|0|false) use_gfx_override=0 ;;
+      *)
+        if [[ -t 0 ]]; then
+          read -r -p "AMD APU/iGPU detected. Install with the ${gfx_target} override (amdgpu-install --gfxversion=${gfx_target}) instead of generic ROCm packages? [Y/n] " ans
+          case "${ans,,}" in
+            n|no) use_gfx_override=0 ;;
+          esac
+        fi
+        ;;
+    esac
+    if [[ "${use_gfx_override}" -eq 1 ]]; then
+      warn "Using --gfxversion=${gfx_target} for ROCm packages (set GFX_OVERRIDE=no to disable)."
+      gfx_args=(--gfxversion="${gfx_target}")
+    else
+      warn "Using generic ROCm packages (gfx override disabled)."
+    fi
+  fi
+
   local out rc
-  out="$(amdgpu-install --usecase=rocm --no-dkms -y 2>&1)"; rc=$?
+  rc=0
+  out="$(amdgpu-install --usecase=rocm --no-dkms -y "${gfx_args[@]}" 2>&1)" || rc=$?
   echo "$out"
   if echo "$out" | grep -qiE "Bar size smaller than needed for binary header|All AMD devices failed IP discovery|No AMD GPU detected for auto-detection"; then
     echo "" >&2
@@ -523,7 +685,7 @@ add_rocm_repo() {
     fi
     if [[ -z "${fb}" ]]; then
       if is_apu_igpu; then
-        warn "Known APU/iGPU IP-discovery limitation; continuing with a generic ROCm install."
+        warn "Known APU/iGPU IP-discovery limitation; continuing with the ROCm install."
       elif [[ -t 0 ]]; then
         read -r -p "Continue with a generic ROCm install anyway? [y/N] " ans
         case "${ans,,}" in
@@ -536,8 +698,13 @@ add_rocm_repo() {
     fi
   fi
   if [[ $rc -ne 0 ]]; then
-    warn "amdgpu-install with --no-dkms failed (rc=$rc). Retrying without --no-dkms flag..."
-    out="$(amdgpu-install --usecase=rocm -y 2>&1)"; rc=$?
+    if [[ "${#gfx_args[@]}" -gt 0 ]]; then
+      warn "amdgpu-install with --gfxversion=${gfx_target} failed (rc=$rc). Retrying with generic ROCm packages..."
+    else
+      warn "amdgpu-install with --no-dkms failed (rc=$rc). Retrying without --no-dkms flag..."
+    fi
+    rc=0
+    out="$(amdgpu-install --usecase=rocm -y 2>&1)" || rc=$?
     echo "$out"
     if echo "$out" | grep -qiE "Bar size smaller than needed for binary header|All AMD devices failed IP discovery|No AMD GPU detected for auto-detection"; then
       echo "" >&2
@@ -551,7 +718,7 @@ add_rocm_repo() {
           *) die "Aborting due to BAR/IP-discovery warnings. Fix BIOS/UEFI and reboot, then re-run." ;;
         esac
       elif is_apu_igpu; then
-        warn "Known APU/iGPU IP-discovery limitation; continuing with a generic ROCm install."
+        warn "Known APU/iGPU IP-discovery limitation; continuing with the ROCm install."
       elif [[ -t 0 ]]; then
         read -r -p "Continue with a generic ROCm install anyway? [y/N] " ans
         case "${ans,,}" in
@@ -653,7 +820,7 @@ MSG
 
 
 # ----------------------------
-# ROCm bandwidth / validation tools (from install_rocm_bandwidth.sh, integrated)
+# ROCm bandwidth / validation tools (from install_bandwidth_package.sh, integrated)
 # ----------------------------
 
 check_os_bw() {
@@ -881,6 +1048,7 @@ main() {
   echo "WARNING: This script is AI-generated and provided \"as is\". Use at your own risk. Review before running." >&2
   require_root
   check_ubuntu_noble
+  show_system_info
   show_gpu_info
   local fb_early="${FALLBACK_GENERIC_ROCM:-}"
   if ! print_bar_diagnostics; then
@@ -891,10 +1059,33 @@ main() {
       *)
         echo "" >&2
         warn "The AMD GPU BAR/IP-discovery checks FAILED (see results above)."
-        warn "It is recommended to STOP the installer now and fix the GPU BAR situation first."
         print_bios_bar_advice
-        warn "Reboot after changing settings, then re-run."
-        if [[ -t 0 ]]; then
+        # On an APU/iGPU the BAR0-too-small failure is a known limitation, so
+        # default to continuing instead of stopping (unless the user explicitly
+        # set FALLBACK_GENERIC_ROCM=no).
+        local apu_continue=0
+        if is_apu_igpu && [[ -z "${fb_early}" ]]; then
+          apu_continue=1
+          warn "AMD APU/iGPU detected: these failures are usually the known iGPU limitation, not a BIOS problem."
+        else
+          warn "It is recommended to STOP the installer now and fix the GPU BAR situation first."
+          warn "Reboot after changing settings, then re-run."
+        fi
+        if [[ "${apu_continue}" -eq 1 ]]; then
+          if [[ -t 0 ]]; then
+            read -r -p "Continue with the installer? [Y/n] " ans
+            case "${ans,,}" in
+              n|no)
+                die "Stopped at user request. Fix the GPU BAR situation and reboot, then re-run."
+                ;;
+              *)
+                warn "Continuing with the install (default for APU/iGPU)."
+                ;;
+            esac
+          else
+            warn "Continuing with the install (non-interactive default for APU/iGPU)."
+          fi
+        elif [[ -t 0 ]]; then
           read -r -p "Stop the installer now? [Y/n] " ans
           case "${ans,,}" in
             n|no)
@@ -938,4 +1129,53 @@ main() {
   log "All done. A reboot is recommended if ROCm was just installed/updated."
 }
 
-main "$@"
+# ----------------------------
+# Entry point: report the result and verify the install
+# ----------------------------
+
+# Runs on any exit, so `set -e` aborts are reported too instead of ending silently.
+report_on_exit() {
+  local rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    printf '\n[ERROR] install_rocm.sh exited with code %d (see messages above).\n' "${rc}" >&2
+  fi
+}
+
+trap report_on_exit EXIT
+
+setup_logging "$@"
+
+main_rc=0
+main "$@" || main_rc=$?
+
+if [[ "${main_rc}" -ne 0 ]]; then
+  warn "ROCm install FAILED (exit code ${main_rc}). See the errors above."
+  exit "${main_rc}"
+fi
+
+log "ROCm install completed successfully."
+
+check_script="${SCRIPT_DIR}/check_rocm_install.sh"
+if [[ ! -f "${check_script}" ]]; then
+  warn "check_rocm_install.sh not found next to this script (${check_script}); skipping verification."
+  exit 0
+fi
+
+log "Running post-install verification: ${check_script}"
+check_rc=0
+# The kernel was already printed at the start of this installer; skip it in the check.
+ROCM_CHECK_SKIP_KERNEL=1 PATH="/opt/rocm/bin:${PATH}" bash "${check_script}" || check_rc=$?
+case "${check_rc}" in
+  0)
+    log "Post-install verification PASSED."
+    exit 0
+    ;;
+  1)
+    warn "Post-install verification passed with warnings (review them above)."
+    exit 0
+    ;;
+  *)
+    warn "Post-install verification FAILED (exit code ${check_rc}). The install may be incomplete."
+    exit "${check_rc}"
+    ;;
+esac
