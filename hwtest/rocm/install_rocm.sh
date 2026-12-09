@@ -1,0 +1,432 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Combined ROCm + bandwidth tools installer for Ubuntu 24.04 (Noble)
+# - Installs ROCm via AMD amdgpu-install (latest noble package)
+# - Then attempts to install ROCm bandwidth/validation tools (APT) and optionally builds rocBandwidthTest from source
+#
+# Tested target context: Ubuntu 24.04.5 LTS, AMD iGPU (e.g. Phoenix3/RDNA3 class)
+# Notes:
+# - ROCm support varies by hardware/kernel; verify with AMD docs.
+# - Reboot recommended after ROCm install.
+# - Run as root: sudo bash ./install_rocm.sh
+
+log() { printf '\n==> %s\n' "$*"; }
+warn() { printf '\n[WARN] %s\n' "$*" >&2; }
+die() { printf '\n[ERROR] %s\n' "$*" >&2; exit 1; }
+
+require_root() {
+  if [[ "${EUID}" -ne 0 ]]; then
+    die "Please run as root (e.g. sudo bash ./install_rocm.sh)"
+  fi
+}
+
+# ----------------------------
+# ROCm install (from install_rocm.sh)
+# ----------------------------
+
+check_ubuntu_noble() {
+  if [[ ! -f /etc/os-release ]]; then
+    die "Cannot detect OS: /etc/os-release not found."
+  fi
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  if [[ "${ID:-}" != "ubuntu" ]]; then
+    warn "This script is written for Ubuntu. Detected ID=${ID:-unknown}."
+  fi
+  if [[ "${VERSION_CODENAME:-}" != "noble" ]]; then
+    warn "This script targets Ubuntu 24.04 (noble). Detected codename=${VERSION_CODENAME:-unknown}."
+    warn "Continuing anyway..."
+  fi
+  log "Detected OS: ${PRETTY_NAME:-unknown}"
+}
+
+show_gpu_info() {
+  log "Detected GPU(s) (lspci):"
+  if command -v lspci >/dev/null 2>&1; then
+    lspci -nn | grep -Ei 'vga|3d|display' || true
+  else
+    warn "lspci not found; install pciutils if you want GPU listing."
+  fi
+}
+
+install_prereqs() {
+  log "Installing prerequisites..."
+  apt-get update
+  apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gnupg \
+    lsb-release \
+    wget \
+    software-properties-common \
+    pciutils
+}
+
+add_rocm_repo() {
+  # ROCm repository setup for Ubuntu 24.04 (noble).
+  # AMD’s installer package/versioning changes over time; this fetches the current
+  # “latest” .deb listed in the noble directory.
+  local noble_dir="https://repo.radeon.com/amdgpu-install/latest/ubuntu/noble"
+  local amdgpu_deb
+
+  log "Fetching latest amdgpu-install package for Ubuntu noble from ${noble_dir} ..."
+  amdgpu_deb="$(curl -fsSL "${noble_dir}/" | sed -n 's/.*href="\([^"]*amdgpu-install_[^"]*\.deb\)".*/\1/p' | head -n1)"
+  [[ -n "${amdgpu_deb}" ]] || die "Could not find amdgpu-install .deb in ${noble_dir}/"
+
+  log "Downloading: ${amdgpu_deb}"
+  tmp_deb="/tmp/amdgpu-install_latest_noble.deb"
+  curl -fsSL -o "${tmp_deb}" "${noble_dir}/${amdgpu_deb}"
+  apt-get install -y "${tmp_deb}"
+  rm -f "${tmp_deb}"
+
+  log "Adding ROCm repositories (amdgpu-install --usecase=rocm) ..."
+  amdgpu-install --usecase=rocm --no-dkms -y || {
+    warn "amdgpu-install with --no-dkms failed. Retrying without --no-dkms flag..."
+    amdgpu-install --usecase=rocm -y
+  }
+}
+
+install_rocm_packages() {
+  log "Installing ROCm packages..."
+  apt-get update
+  # Core/meta packages. You can trim this list if you want a smaller install.
+  apt-get install -y \
+    rocm \
+    rocm-dev \
+    rocm-libs \
+    rocm-hip-runtime \
+    rocm-opencl-runtime || {
+      warn "Some packages may not exist with this setup. Trying minimal set: rocm-hip-runtime rocm-opencl-runtime rocm-smi-lib..."
+      apt-get install -y rocm-hip-runtime rocm-opencl-runtime rocm-smi-lib || true
+    }
+}
+
+check_bios_bar_warnings() {
+  log "Checking for common ROCm/AMD GPU BAR/firmware warning signs (dmesg/journal)..."
+  local found=0
+  local out=""
+  if command -v dmesg >/dev/null 2>&1; then
+    out="$(dmesg 2>&1 | tail -n 200 || true)"
+  fi
+  if [[ -z "${out}" ]] && command -v journalctl >/dev/null 2>&1; then
+    out="$(journalctl -k -n 200 --no-pager 2>&1 || true)"
+  fi
+  if echo "${out}" | grep -qiE "Bar size smaller than needed for binary header|All AMD devices failed IP discovery|No AMD GPU detected for auto-detection|failed IP discovery"; then
+    found=1
+  fi
+  if [[ "${found}" -eq 1 ]]; then
+    echo "" >&2
+    echo "ERROR: Detected AMD/ROCm BAR/IP-discovery warning patterns in recent kernel messages." >&2
+    echo "This typically means the GPU may not be usable by ROCm until BIOS/UEFI settings are fixed." >&2
+    echo "" >&2
+    echo "Common fixes in BIOS/UEFI:" >&2
+    echo "  1. Enable \"Above 4G Decoding\"" >&2
+    echo "  2. Enable \"Resizable BAR\" (Re-Size BAR) if available" >&2
+    echo "  3. Disable \"Compatibility Support Module\" (CSM) / use UEFI mode" >&2
+    echo "" >&2
+    echo "Example warning patterns:" >&2
+    echo "  - WARNING: Skipping device: ... Bar size smaller than needed for binary header." >&2
+    echo "  - ERROR: All AMD devices failed IP discovery." >&2
+    echo "  - WARNING: No AMD GPU detected for auto-detection. Using generic rocm packages." >&2
+    echo "" >&2
+    die "Aborting because ROCm GPU detection is likely broken due to BAR/firmware settings. Fix BIOS/UEFI and reboot, then re-run this script."
+  else
+    log "No obvious BAR/IP-discovery warning patterns found in recent kernel messages (this is not a guarantee)."
+  fi
+}
+
+configure_user_groups() {
+  local target_user="${SUDO_USER:-${USER:-}}"
+  if [[ -z "${target_user}" || "${target_user}" == "root" ]]; then
+    warn "Could not determine a non-root target user (SUDO_USER/USER). Skipping group add."
+    warn "Manually add your user to groups: sudo usermod -aG video,render <username>"
+    return 0
+  fi
+  log "Adding user '${target_user}' to groups: video, render ..."
+  usermod -aG video,render "${target_user}" || warn "Failed to add groups (maybe already set)."
+}
+
+print_post_steps() {
+  log "Post-install steps (ROCm)"
+  cat <<'MSG'
+
+1) Reboot recommended:
+   sudo reboot
+
+2) After reboot, verify ROCm installation:
+   - Check ROCm SMI:
+       rocm-smi
+   - Check HIP:
+       rocminfo | less
+       hipconfig --full
+
+3) Environment variables (usually handled by packages). If needed, add to ~/.bashrc:
+   export PATH=/opt/rocm/bin:$PATH
+   export LD_LIBRARY_PATH=/opt/rocm/lib:$LD_LIBRARY_PATH
+
+4) For PyTorch (ROCm) or other frameworks, follow their ROCm install docs for the matching ROCm version.
+
+5) If something fails, check AMD docs:
+   https://rocm.docs.amd.com/projects/install-on-linux/en/latest/install/quick-start.html
+MSG
+}
+
+
+# ----------------------------
+# ROCm bandwidth / validation tools (from install_rocm_bandwidth.sh, integrated)
+# ----------------------------
+
+check_os_bw() {
+  if [[ -f /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    log "Detected OS: ${PRETTY_NAME:-unknown}"
+  else
+    warn "Cannot read /etc/os-release"
+  fi
+}
+
+check_rocm_bw() {
+  if [[ -d /opt/rocm ]]; then
+    log "Found /opt/rocm"
+    if [[ -x /opt/rocm/bin/rocminfo ]]; then
+      log "rocminfo available: /opt/rocm/bin/rocminfo"
+    fi
+  else
+    warn "/opt/rocm not found. ROCm may not be installed."
+  fi
+
+  log "APT policy/info for ROCm core packages (if installed/configured):"
+  if command -v apt >/dev/null 2>&1; then
+    apt policy rocm-core 2>&1 | sed -n '1,20p' || true
+    echo ""
+    apt policy rocm 2>&1 | sed -n '1,20p' || true
+    echo ""
+    log "Installed amdrocm core packages (sample):"
+    dpkg -l 2>&1 | grep -E '^ii[[:space:]]+amdrocm-core' | sed -n '1,10p' || true
+  else
+    warn "apt not found; cannot show package policy."
+  fi
+}
+
+apt_update_safe_bw() {
+  log "Running apt-get update..."
+  apt-get update
+}
+
+install_if_available_bw() {
+  local pkg="$1"
+  if apt-cache show "${pkg}" >/dev/null 2>&1; then
+    log "Installing package: ${pkg}"
+    apt-get install -y "${pkg}"
+    return 0
+  else
+    warn "Package not found in APT repos: ${pkg}"
+    return 1
+  fi
+}
+
+try_install_bandwidth_tools() {
+  log "Attempting to install ROCm bandwidth/validation tools..."
+
+  local installed_any=0
+
+  if install_if_available_bw "rocbandwidthtest"; then
+    installed_any=1
+  fi
+  if install_if_available_bw "rocm-bandwidth-test"; then
+    installed_any=1
+  fi
+
+  if install_if_available_bw "rocm-validation-suite"; then
+    installed_any=1
+  fi
+  if install_if_available_bw "rvs"; then
+    installed_any=1
+  fi
+
+  install_if_available_bw "rocm-dev" >/dev/null 2>&1 || true
+
+  if [[ "${installed_any}" -eq 0 ]]; then
+    warn "No known bandwidth/validation packages were installed from APT."
+    warn "Try searching manually, e.g.: apt search rocbandwidth | cat; apt search rvs | cat"
+  fi
+}
+
+ask_build_from_source_bw() {
+  if [[ -n "${BUILD_FROM_SOURCE:-}" ]]; then
+    case "${BUILD_FROM_SOURCE,,}" in
+      y|yes|1|true) return 0 ;;
+      n|no|0|false) return 1 ;;
+      *) warn "Unknown BUILD_FROM_SOURCE='${BUILD_FROM_SOURCE}', ignoring." ;;
+    esac
+  fi
+
+  if [[ ! -t 0 ]]; then
+    warn "No TTY available to prompt; skipping build-from-source. Set BUILD_FROM_SOURCE=yes to force."
+    return 1
+  fi
+
+  echo ""
+  read -r -p "No ROCm bandwidth packages found via APT. Build rocBandwidthTest from source now? [y/N] " ans
+  case "${ans,,}" in
+    y|yes) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+build_rocbandwidthtest_from_source_bw() {
+  log "Attempting to build rocBandwidthTest from source (best effort)..."
+
+  if [[ ! -d /opt/rocm ]]; then
+    warn "/opt/rocm not found. ROCm is likely required; build may fail."
+  fi
+
+  local build_deps=(git cmake build-essential)
+  log "Installing build dependencies (git, cmake, build-essential) if needed..."
+  apt-get update
+  apt-get install -y --no-install-recommends "${build_deps[@]}" pkg-config || {
+    warn "Failed to install some build dependencies. Continuing anyway..."
+  }
+
+  local src_dir="${ROCBWTEST_SRC_DIR:-/tmp/rocBandwidthTest}"
+  local repo_url="${ROCBWTEST_REPO:-https://github.com/ROCm/rocBandwidthTest.git}"
+  local branch="${ROCBWTEST_BRANCH:-}"
+
+  if [[ -d "${src_dir}/.git" ]]; then
+    log "Using existing source dir: ${src_dir}"
+    if [[ ! -w "${src_dir}" || ! -w "${src_dir}/.git" ]]; then
+      warn "Source dir ${src_dir} is not writable (possible root-owned files)."
+      if [[ -n "${CLEAN_SRC_DIR:-}" ]]; then
+        case "${CLEAN_SRC_DIR,,}" in
+          y|yes|1|true) sudo rm -rf "${src_dir}" 2>&1 || rm -rf "${src_dir}" 2>&1 || die "Failed to remove ${src_dir}." ;;
+          *) die "Cannot proceed with non-writable ${src_dir}. Set CLEAN_SRC_DIR=yes to auto-remove or remove it manually (sudo rm -rf ${src_dir})." ;;
+        esac
+      elif [[ -t 0 ]]; then
+        read -r -p "Remove and re-clone ${src_dir}? [y/N] " ans
+        case "${ans,,}" in
+          y|yes) sudo rm -rf "${src_dir}" 2>&1 || rm -rf "${src_dir}" 2>&1 || die "Failed to remove ${src_dir}." ;;
+          *) die "Aborted. Remove ${src_dir} manually (e.g. sudo rm -rf ${src_dir}) then re-run." ;;
+        esac
+      else
+        die "Source dir ${src_dir} not writable and no TTY to prompt. Run: sudo rm -rf ${src_dir} (or set CLEAN_SRC_DIR=yes)."
+      fi
+    else
+      GIT_TERMINAL_PROMPT=0 git -C "${src_dir}" pull --ff-only || warn "git pull failed; continuing with existing tree."
+    fi
+  fi
+
+  if [[ ! -d "${src_dir}/.git" ]]; then
+    log "Cloning ${repo_url} into ${src_dir} ..."
+    if [[ -e "${src_dir}" ]]; then
+      warn "Existing path ${src_dir} found."
+      if [[ -n "${CLEAN_SRC_DIR:-}" ]]; then
+        case "${CLEAN_SRC_DIR,,}" in
+          y|yes|1|true) sudo rm -rf "${src_dir}" 2>&1 || rm -rf "${src_dir}" 2>&1 || die "Failed to remove ${src_dir}." ;;
+          *) die "Refusing to overwrite ${src_dir}. Set CLEAN_SRC_DIR=yes or remove it manually (sudo rm -rf ${src_dir})." ;;
+        esac
+      elif [[ -t 0 ]]; then
+        read -r -p "Remove existing ${src_dir} and clone fresh? [y/N] " ans
+        case "${ans,,}" in
+          y|yes) sudo rm -rf "${src_dir}" 2>&1 || rm -rf "${src_dir}" 2>&1 || die "Failed to remove ${src_dir}." ;;
+          *) die "Aborted. Remove ${src_dir} manually (e.g. sudo rm -rf ${src_dir}) then re-run." ;;
+        esac
+      else
+        die "Existing ${src_dir} present and no TTY. Run: sudo rm -rf ${src_dir} (or set CLEAN_SRC_DIR=yes)."
+      fi
+    fi
+    if [[ -n "${branch}" ]]; then
+      GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "${branch}" "${repo_url}" "${src_dir}" || die "git clone failed. Tried: ${repo_url} (branch ${branch})."
+    else
+      GIT_TERMINAL_PROMPT=0 git clone --depth 1 "${repo_url}" "${src_dir}" || die "git clone failed. Tried: ${repo_url}. Set ROCBWTEST_REPO to a valid repo if needed."
+    fi
+  fi
+
+  local build_dir="${src_dir}/build"
+  mkdir -p "${build_dir}"
+  log "Configuring with CMake (ROCM_PATH=/opt/rocm if present)..."
+  local rocm_path="/opt/rocm"
+  if [[ ! -d "${rocm_path}" ]]; then
+    rocm_path="${ROCM_PATH:-}"
+  fi
+
+  pushd "${build_dir}" >/dev/null
+  if [[ -n "${rocm_path}" && -d "${rocm_path}" ]]; then
+    cmake .. -DCMAKE_BUILD_TYPE=Release -DROCM_PATH="${rocm_path}" -DCMAKE_PREFIX_PATH="${rocm_path}"
+  else
+    cmake .. -DCMAKE_BUILD_TYPE=Release
+  fi
+
+  log "Building..."
+  cmake --build . --parallel "$(nproc || echo 2)"
+
+  log "Build finished. Looking for rocBandwidthTest binary..."
+  local found_bin
+  found_bin="$(find "${build_dir}" -maxdepth 3 -type f -name 'rocBandwidthTest*' -perm -111 2>&1 | head -n1 || true)"
+  if [[ -z "${found_bin}" ]]; then
+    found_bin="$(find "${build_dir}" -maxdepth 3 -type f -name 'rocbandwidthtest*' 2>&1 | head -n1 || true)"
+  fi
+  if [[ -n "${found_bin}" ]]; then
+    log "Built binary: ${found_bin}"
+    echo "You can run it directly, e.g.: ${found_bin}"
+    if [[ -w /usr/local/bin ]]; then
+      cp -f "${found_bin}" /usr/local/bin/rocBandwidthTest 2>&1 || true
+      log "Copied to /usr/local/bin/rocBandwidthTest (if copy succeeded)."
+    else
+      warn "Cannot write to /usr/local/bin. Copy manually if desired."
+    fi
+  else
+    warn "Could not locate built rocBandwidthTest binary under ${build_dir}. Check build output above."
+  fi
+  popd >/dev/null
+}
+
+print_bw_hints() {
+  log "Done (bandwidth tools). Quick checks / next steps:"
+  cat <<'MSG'
+
+Try to locate installed binaries:
+  find /opt/rocm -name 'rocbandwidthtest*' -not -path '*/proc/*' 2>&1 | sed -n '1,80p'
+  find /opt/rocm -name 'rvs*' -not -path '*/proc/*' 2>&1 | sed -n '1,80p'
+  command -v rocBandwidthTest 2>&1 || true
+  command -v rvs 2>&1 || true
+
+Examples:
+  rocBandwidthTest
+
+MSG
+}
+
+main() {
+  require_root
+  check_ubuntu_noble
+  show_gpu_info
+  install_prereqs
+  add_rocm_repo
+  install_rocm_packages
+  check_bios_bar_warnings
+  configure_user_groups
+  print_post_steps
+
+  log "Now installing/configuring ROCm bandwidth/validation tools (best effort)..."
+  check_os_bw
+  check_rocm_bw
+  apt_update_safe_bw
+  try_install_bandwidth_tools
+
+  if ! command -v rocBandwidthTest >/dev/null 2>&1 && ! command -v rocbandwidthtest >/dev/null 2>&1; then
+    if ask_build_from_source_bw; then
+      build_rocbandwidthtest_from_source_bw
+    else
+      log "Skipping build-from-source for rocBandwidthTest."
+    fi
+  else
+    log "rocBandwidthTest already found in PATH; skipping build-from-source prompt."
+  fi
+
+  print_bw_hints
+  log "All done. A reboot is recommended if ROCm was just installed/updated."
+}
+
+main "$@"

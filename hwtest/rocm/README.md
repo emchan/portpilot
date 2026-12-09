@@ -1,0 +1,57 @@
+# ROCm HW test scripts (this directory)
+
+Scripts to install ROCm tooling and run basic bandwidth/health checks on Ubuntu (tested context: Ubuntu 24.04 “noble”, AMD iGPU/APU like Phoenix/RDNA3 class).
+
+## Files
+
+- `install_rocm.sh` — Combined installer: installs ROCm on Ubuntu (AMD `amdgpu-install` for noble, latest installer `.deb`) then attempts to install ROCm bandwidth/validation tools via APT and optionally build `rocBandwidthTest` from source. Adds user to `video`/`render` groups and prints verification steps. Reboot recommended after install.
+- `install_opencode_service.sh` — Install and enable a systemd service to run `opencode serve` (configurable via env vars like `OPENCODE_HOST`, `OPENCODE_PORT`, `OPENCODE_USER`).
+- `install_rocm_bandwidth.sh` — Best-effort install of ROCm bandwidth/validation packages via APT (e.g. `rocbandwidthtest`, `rocm-bandwidth-test`, `rocm-validation-suite`, `rvs`) if available in configured repos.
+- `test-rocm-bandwidth.sh` — Runs a quick test sweep and prints a summary table: system info, ROCm/GPU detection, CPU-CPU memory copy benchmark, and notes about CPU-GPU/GPU-GPU (needs `rocBandwidthTest` for accurate numbers). Attempts size-focused CPU-GPU notes around reported VRAM when possible.
+
+## Typical usage
+
+### 1) Install ROCm + bandwidth tools (Ubuntu noble)
+```bash
+sudo bash ./install_rocm.sh
+sudo reboot
+```
+After reboot:
+```bash
+rocminfo
+rocm-smi
+```
+
+### 2) Verify ROCm install (optional but recommended)
+```bash
+bash ./check_rocm_install.sh
+```
+
+### 3) (Optional) Install bandwidth/validation tools
+Requires ROCm repos configured.
+```bash
+sudo bash ./install_rocm_bandwidth.sh
+```
+
+### 4) Run bandwidth test helper
+```bash
+bash ./test-rocm-bandwidth.sh
+```
+
+### 5) (Optional) Install OpenCode as a systemd service
+Defaults run `opencode serve` on `127.0.0.1:4096` as user `emchan` (edit script or override env vars).
+```bash
+sudo bash ./install_opencode_service.sh
+sudo systemctl status opencode.service
+sudo journalctl -u opencode.service -f
+```
+
+## Notes
+
+- ROCm support for laptop/iGPU APUs can be version/kernel sensitive; verify against AMD documentation for your ROCm release.
+- `test-rocm-bandwidth.sh` reports **dedicated VRAM** (best effort via `rocm-smi`) and **total system memory** in its summary table.
+- If `rocBandwidthTest` is not installed, CPU-GPU and GPU-GPU numeric bandwidth tests will be skipped/not available.
+
+## Caveats
+
+- These are helper scripts, not an official AMD installer flow beyond what they automate. Review before running on production systems.
