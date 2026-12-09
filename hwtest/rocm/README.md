@@ -19,6 +19,7 @@ All scripts are AI-generated and provided "as is" - review them before running w
 
 - `memory_test_hip.sh` - Advanced HIP memory tests: prints gfx target, integrated/discrete type, compute units, clocks and theoretical peak bandwidth, probes the largest `hipMalloc` (dedicated VRAM) and mapped `hipHostMalloc` (shared host memory) allocation, then sweeps buffer sizes (64 B .. 256 MiB) measuring copy (read+write), read, write and fill kernels on both heaps plus CPU mapped read/write. Shared-heap averages are reported as degradation from the dedicated heap. `--quick` runs a single 256 MiB size. Env: `HIP_ALLOC_TEST_MAX_MB`, `HIP_BW_MAX_MB`, `HIP_BW_ITERS`, `HIP_SIZES`, `HIPCC`, `HIPCC_FLAGS`. Requires `hipcc` and the HIP headers.
 - `test-rocm-bandwidth.sh` - Quick test sweep with a summary table: system info, ROCm/GPU detection, CPU-CPU memory copy benchmark, and notes on CPU-GPU/GPU-GPU (needs `rocBandwidthTest` for accurate numbers). Reports dedicated VRAM (best effort via `rocm-smi`) and total system memory.
+- `test_vector_vs_matrix.sh` - Sweeps GEMM shapes and compares the vector (fp32 VALU) and matrix (fp16/bf16/int8 WMMA) compute paths with rocBLAS: prints a tab-justified TFLOPS/TOPS table per shape (fp16/bf16/int8 speedup over fp32) and takeaways. Shapes can be `N` (NxNxN) or `MxNxK`, so thin, fat and very large matrices are covered. On RDNA3 there is no MFMA/systolic array (that is CDNA), so WMMA is the closest matrix path. `--quick` uses smaller shapes. Env: `GEMM_SIZES` (default squares 128..8192 plus thin/fat shapes), `GEMM_ITERS`, `HIPCC`, `HIPCC_FLAGS`. Requires `hipcc`, HIP headers and rocBLAS headers. A full sweep of the default shapes takes a while (the 8192 GEMM dominates).
 
 ## Usage
 
@@ -51,7 +52,16 @@ bash ./memory_test_hip.sh --quick   # fast single-size run
 
 For the interactive HIP vs Vulkan sweep across configurations, see `../test_bandwidth_compare.py`.
 
-### 4) Install bandwidth/validation tools (optional)
+### 4) Vector vs matrix compute test
+
+Compares fp32 (vector) with fp16/bf16 (WMMA matrix) rocBLAS GEMM throughput:
+
+```bash
+bash ./test_vector_vs_matrix.sh
+bash ./test_vector_vs_matrix.sh --quick   # smaller GEMM
+```
+
+### 5) Install bandwidth/validation tools (optional)
 
 Requires ROCm repos configured.
 
@@ -59,7 +69,7 @@ Requires ROCm repos configured.
 sudo bash ./install_bandwidth_package.sh
 ```
 
-### 5) Run the bandwidth test helper
+### 6) Run the bandwidth test helper
 
 ```bash
 bash ./test-rocm-bandwidth.sh
