@@ -169,6 +169,86 @@ check_existing_rocm_install() {
   fi
 }
 
+# Return 0 if this machine looks like an AMD APU with integrated graphics
+# (e.g. Radeon 780M). On these iGPUs, IP discovery reports the UMA frame buffer
+# as VRAM, which is normally larger than the fixed BAR0 aperture (often 256 MiB),
+# so amdgpu-install prints "Bar size smaller than needed for binary header" no
+# matter how the BIOS is configured. This is a known amd-ip-discovery limitation,
+# not a BIOS misconfiguration. Override with ASSUME_APU_IGPU=yes|no.
+is_apu_igpu() {
+  case "${ASSUME_APU_IGPU:-}" in
+    y|yes|1|true) return 0 ;;
+    n|no|0|false) return 1 ;;
+  esac
+  grep -qi 'AuthenticAMD' /proc/cpuinfo 2>/dev/null || return 1
+  grep -qiE 'Radeon|APU' /proc/cpuinfo 2>/dev/null
+}
+
+# Print BAR-related advice tailored to the first AMD display device:
+# - detect whether Above 4G Decoding is already active (BAR0 above 4G)
+# - detect whether the device exposes PCI resizable-BAR capability
+# - detect APU/iGPU (integrated graphics), where a small BAR0 is expected
+print_bios_bar_advice() {
+  local devdir="" d vendor class
+  for d in /sys/bus/pci/devices/*; do
+    [[ -r "$d/vendor" && -r "$d/class" ]] || continue
+    vendor="$(cat "$d/vendor" 2>/dev/null || true)"
+    class="$(cat "$d/class" 2>/dev/null || true)"
+    if [[ "$vendor" == "0x1002" && "$class" == 0x03* ]]; then
+      devdir="$d"
+      break
+    fi
+  done
+
+  local bar0_start="" above4g=0 has_resize=0 resize_info="-"
+  if [[ -n "$devdir" ]]; then
+    if [[ -r "$devdir/resource" ]]; then
+      read -r bar0_start _ _ < "$devdir/resource" || true
+    fi
+    if [[ -n "$bar0_start" ]] && (( bar0_start > 0xFFFFFFFF )); then
+      above4g=1
+    fi
+    if [[ -e "$devdir/resource0_resize" ]]; then
+      has_resize=1
+      resize_info="$(cat "$devdir/resource0_resize" 2>/dev/null || echo present)"
+    fi
+  fi
+
+  if is_apu_igpu; then
+    echo "Known APU/iGPU BAR limitation (integrated AMD graphics, e.g. Radeon 780M):" >&2
+    echo "  AMD IP discovery reports the UMA frame buffer as VRAM, but an iGPU's BAR0" >&2
+    echo "  aperture is fixed (often 256 MiB). \"Above 4G Decoding\" / \"Resizable BAR\"" >&2
+    echo "  cannot enlarge an integrated GPU's BAR, so this message can appear even" >&2
+    echo "  with those BIOS options enabled. AMD notes the installation can still succeed." >&2
+    echo "  Options:" >&2
+    echo "  1. If rocminfo already lists the GPU, continue with FALLBACK_GENERIC_ROCM=yes" >&2
+    echo "  2. Or use amdgpu-install --gfxversion=<target> (e.g. gfx1103) directly" >&2
+    echo "  3. If you also have a discrete AMD GPU, disable the iGPU in BIOS" >&2
+    return 0
+  fi
+
+  echo "Common fixes in BIOS/UEFI:" >&2
+  if [[ "$above4g" -eq 1 && "$has_resize" -eq 0 ]]; then
+    echo "  ! BAR0 is already mapped above 4G (${bar0_start}), so \"Above 4G Decoding\" appears enabled." >&2
+    echo "  ! This device exposes no resizable-BAR capability (no resource0_resize), so the" >&2
+    echo "    BIOS \"Resizable BAR\" setting cannot enlarge its BAR." >&2
+    echo "  Other options:" >&2
+    echo "    1. Update motherboard BIOS/firmware and the kernel (support may be added later)" >&2
+    echo "    2. Reduce the iGPU UMA frame buffer size in BIOS so it fits within BAR0" >&2
+    echo "    3. If rocminfo already detects the GPU, rerun with FALLBACK_GENERIC_ROCM=yes" >&2
+  elif [[ "$has_resize" -eq 1 ]]; then
+    echo "  ! Resizable BAR is supported by this device (resource0_resize present: ${resize_info})." >&2
+    echo "    1. Enable/enlarge \"Resizable BAR\" in BIOS, or write a larger size to" >&2
+    echo "       ${devdir}/resource0_resize and reboot" >&2
+    echo "    2. Ensure \"Above 4G Decoding\" is enabled" >&2
+    echo "    3. Disable \"Compatibility Support Module\" (CSM) / use UEFI mode" >&2
+  else
+    echo "  1. Enable \"Above 4G Decoding\"" >&2
+    echo "  2. Enable \"Resizable BAR\" (Re-Size BAR) if available" >&2
+    echo "  3. Disable \"Compatibility Support Module\" (CSM) / use UEFI mode" >&2
+  fi
+}
+
 # Re-run the same read-only checks that amdgpu-install uses (see
 # /usr/share/amdgpu-install/amd-ip-discovery/) and print the per-GPU results.
 # Override PCI_SYSFS_DIR to point at a different sysfs tree (for testing).
@@ -179,11 +259,14 @@ print_bar_diagnostics() {
     return 0
   fi
 
-  PCI_SYSFS_DIR="${PCI_SYSFS_DIR:-/sys/bus/pci/devices}" python3 - <<'PY'
+  local apu=0
+  is_apu_igpu && apu=1
+  APU_IGPU="${apu}" PCI_SYSFS_DIR="${PCI_SYSFS_DIR:-/sys/bus/pci/devices}" python3 - <<'PY'
 import os
 import struct
 
 base = os.environ.get("PCI_SYSFS_DIR", "/sys/bus/pci/devices")
+APU_IGPU = os.environ.get("APU_IGPU", "0") == "1"
 AMD_VENDOR_ID = 0x1002
 BINARY_SIGNATURE = 0x28211407
 DISCOVERY_TABLE_SIGNATURE = 0x53445049
@@ -252,6 +335,28 @@ def bar_size(path):
         return None
 
 
+def bar0_location(devdir):
+    """Return BAR0 start address (int) or None."""
+    try:
+        with open(os.path.join(devdir, "resource")) as f:
+            parts = f.readline().split()
+        return int(parts[0], 16) if parts else None
+    except (OSError, ValueError):
+        return None
+
+
+def bar0_resize(devdir):
+    """Return the resource0_resize contents if resizable BAR is exposed, else None."""
+    path = os.path.join(devdir, "resource0_resize")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path) as f:
+            return f.read().strip() or "present"
+    except OSError:
+        return "present"
+
+
 def explain():
     print("  Checks performed (mirroring /usr/share/amdgpu-install/amd-ip-discovery):")
     print(f"    - Enumerate AMD PCI devices in {base} (vendor 0x1002)")
@@ -287,9 +392,25 @@ def classify(devdir):
     header_off = vram - DISCOVERY_TMR_OFFSET
     required = header_off + 12
     if b0 < required:
+        if APU_IGPU:
+            return (b0, vram, required,
+                    "WARN: BAR0 too small (have %s, need %s) - known APU/iGPU limitation; "
+                    "if rocminfo sees the GPU, continue with FALLBACK_GENERIC_ROCM=yes or --gfxversion"
+                    % (human(b0), human(required)))
+        start = bar0_location(devdir)
+        resize = bar0_resize(devdir)
+        above4g = start is not None and start > 0xFFFFFFFF
+        if above4g and resize is None:
+            hint = ("BAR0 is already above 4G and this device exposes no resizable-BAR capability; "
+                    "update BIOS/kernel or reduce the iGPU UMA frame buffer, or set FALLBACK_GENERIC_ROCM=yes")
+        elif resize is not None:
+            hint = ("resizable BAR supported (resource0_resize=%s); enable/enlarge it in BIOS or write "
+                    "a larger size to resource0_resize, then reboot" % resize)
+        else:
+            hint = "enable Above 4G Decoding / Resizable BAR, disable CSM"
         return (b0, vram, required,
-                "FAIL: BAR0 too small (have %s, need %s) -> enable Above 4G Decoding / Resizable BAR, disable CSM"
-                % (human(b0), human(required)))
+                "FAIL: BAR0 too small (have %s, need %s); %s"
+                % (human(b0), human(required), hint))
 
     sig = read_u32(res0, header_off)
     if sig is None:
@@ -389,10 +510,7 @@ add_rocm_repo() {
     echo "  - Bar size smaller than needed for binary header (or similar)" >&2
     echo "  - All AMD devices failed IP discovery / No AMD GPU detected for auto-detection" >&2
     echo "" >&2
-    echo "Common fixes in BIOS/UEFI:" >&2
-    echo "  1. Enable \"Above 4G Decoding\"" >&2
-    echo "  2. Enable \"Resizable BAR\" (Re-Size BAR) if available" >&2
-    echo "  3. Disable \"Compatibility Support Module\" (CSM) / use UEFI mode" >&2
+    print_bios_bar_advice
     echo "" >&2
     print_bar_diagnostics || true
     local fb="${FALLBACK_GENERIC_ROCM:-}"
@@ -404,7 +522,9 @@ add_rocm_repo() {
       esac
     fi
     if [[ -z "${fb}" ]]; then
-      if [[ -t 0 ]]; then
+      if is_apu_igpu; then
+        warn "Known APU/iGPU IP-discovery limitation; continuing with a generic ROCm install."
+      elif [[ -t 0 ]]; then
         read -r -p "Continue with a generic ROCm install anyway? [y/N] " ans
         case "${ans,,}" in
           y|yes) warn "Continuing with generic ROCm install as requested (may not work correctly)." ;;
@@ -422,7 +542,7 @@ add_rocm_repo() {
     if echo "$out" | grep -qiE "Bar size smaller than needed for binary header|All AMD devices failed IP discovery|No AMD GPU detected for auto-detection"; then
       echo "" >&2
       echo "WARNING/ERROR indicators from amdgpu-install (retry):" >&2
-      echo "Common fixes in BIOS/UEFI: enable Above 4G Decoding, enable Resizable BAR, disable CSM." >&2
+      print_bios_bar_advice
       print_bar_diagnostics || true
       local fb2="${FALLBACK_GENERIC_ROCM:-}"
       if [[ -n "${fb2}" ]]; then
@@ -430,6 +550,8 @@ add_rocm_repo() {
           y|yes|1|true) warn "FALLBACK_GENERIC_ROCM=${fb2} set; continuing despite warnings." ;;
           *) die "Aborting due to BAR/IP-discovery warnings. Fix BIOS/UEFI and reboot, then re-run." ;;
         esac
+      elif is_apu_igpu; then
+        warn "Known APU/iGPU IP-discovery limitation; continuing with a generic ROCm install."
       elif [[ -t 0 ]]; then
         read -r -p "Continue with a generic ROCm install anyway? [y/N] " ans
         case "${ans,,}" in
@@ -479,10 +601,7 @@ check_bios_bar_warnings() {
     echo "ERROR: Detected AMD/ROCm BAR/IP-discovery warning patterns in recent kernel messages." >&2
     echo "This typically means the GPU may not be usable by ROCm until BIOS/UEFI settings are fixed." >&2
     echo "" >&2
-    echo "Common fixes in BIOS/UEFI:" >&2
-    echo "  1. Enable \"Above 4G Decoding\"" >&2
-    echo "  2. Enable \"Resizable BAR\" (Re-Size BAR) if available" >&2
-    echo "  3. Disable \"Compatibility Support Module\" (CSM) / use UEFI mode" >&2
+    print_bios_bar_advice
     echo "" >&2
     print_bar_diagnostics || true
     echo "Example warning patterns:" >&2
@@ -772,8 +891,9 @@ main() {
       *)
         echo "" >&2
         warn "The AMD GPU BAR/IP-discovery checks FAILED (see results above)."
-        warn "It is recommended to STOP the installer now and fix BIOS/UEFI first:"
-        warn "  enable \"Above 4G Decoding\" and \"Resizable BAR\", disable CSM, reboot, then re-run."
+        warn "It is recommended to STOP the installer now and fix the GPU BAR situation first."
+        print_bios_bar_advice
+        warn "Reboot after changing settings, then re-run."
         if [[ -t 0 ]]; then
           read -r -p "Stop the installer now? [Y/n] " ans
           case "${ans,,}" in
