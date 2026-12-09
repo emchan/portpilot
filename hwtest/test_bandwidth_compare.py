@@ -297,9 +297,9 @@ def main():
 
     testers = []
     if not args.skip_vulkan:
-        testers.append(("vulkan", SCRIPT_DIR / "memory_test_vulkan.sh"))
+        testers.append(("vulkan", SCRIPT_DIR / "vulkan" / "memory_test_vulkan.sh"))
     if not args.skip_hip:
-        testers.append(("hip", SCRIPT_DIR / "memory_test_hip.sh"))
+        testers.append(("hip", SCRIPT_DIR / "rocm" / "memory_test_hip.sh"))
 
     runs = {}
     for api, path in testers:
