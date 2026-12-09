@@ -48,9 +48,12 @@ sudo journalctl -u opencode.service -f
 
 ## Notes
 
+- `install_rocm.sh` detects an existing ROCm install (via `/opt/rocm` and installed `rocm*`/`amdrocm*` packages) and asks whether to **purge it** before installing. Answer `y` to run a best-effort purge (removes detected packages plus leftover `/opt/rocm*` trees and ROCm/AMDGPU apt repo files). Control it non-interactively with `PURGE_EXISTING_ROCM=yes` or `PURGE_EXISTING_ROCM=no`.
 - ROCm support for laptop/iGPU APUs can be version/kernel sensitive; verify against AMD documentation for your ROCm release.
 - `test-rocm-bandwidth.sh` reports **dedicated VRAM** (best effort via `rocm-smi`) and **total system memory** in its summary table.
 - If `rocBandwidthTest` is not installed, CPU-GPU and GPU-GPU numeric bandwidth tests will be skipped/not available.
+- Both installers are AI-generated and provided “as is”; review them before running with `sudo`. See `## Caveats`.
+- `install_rocm_bandwidth.sh` detects existing `rocBandwidthTest` installs and asks to purge them (`PURGE_EXISTING_BW=yes|no` for non-interactive use).
 
 ## Caveats
 

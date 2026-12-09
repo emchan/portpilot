@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -u
+
+# WARNING: This script is AI-generated and provided "as is". Use at your own risk. Review before running.
 # Note: we do not use set -e so the script can continue reporting even if a sub-test fails.
 
 log()  { printf '\n==> %s\n' "$*"; }
@@ -375,6 +377,7 @@ MSG
 }
 
 main() {
+  echo "WARNING: This script is AI-generated and provided "as is". Use at your own risk. Review before running." >&2
   print_header
   detect_system
   detect_rocm

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# WARNING: This script is AI-generated and provided "as is". Use at your own risk. Review before running with elevated privileges.
+
 # Combined ROCm + bandwidth tools installer for Ubuntu 24.04 (Noble)
 # - Installs ROCm via AMD amdgpu-install (latest noble package)
 # - Then attempts to install ROCm bandwidth/validation tools (APT) and optionally builds rocBandwidthTest from source
@@ -61,6 +63,110 @@ install_prereqs() {
     wget \
     software-properties-common \
     pciutils
+}
+
+# List installed packages that look like ROCm (both upstream "rocm-*" and the
+# AMD-packaged "amdrocm*" variants). Prints one package name per line.
+list_installed_rocm_packages() {
+  if ! command -v dpkg-query >/dev/null 2>&1; then
+    return 0
+  fi
+  dpkg-query -W -f='${Package} ${Status}\n' 2>/dev/null \
+    | awk '$4=="installed" {print $1}' \
+    | grep -E '^(amdrocm|rocm)' || true
+}
+
+purge_existing_rocm() {
+  local pkgs
+  pkgs="$(list_installed_rocm_packages)"
+
+  if [[ -n "${pkgs}" ]]; then
+    local count
+    count="$(printf '%s\n' "${pkgs}" | wc -l | tr -d ' ')"
+    log "Purging ${count} ROCm package(s) via apt-get (best effort)..."
+    printf '%s\n' "${pkgs}" | sed 's/^/  - /'
+    # Stop possible ROCm services before purging.
+    systemctl stop rocm-smi 2>/dev/null || true
+    # shellcheck disable=SC2086
+    apt-get remove --purge -y ${pkgs} 2>&1 || warn "Some ROCm packages could not be purged automatically."
+    apt-get autoremove -y 2>&1 || true
+  else
+    log "No ROCm packages found via dpkg; skipping package purge."
+  fi
+
+  # Remove leftover install trees, repos and keyrings so the next install is clean.
+  local leftover
+  for leftover in /opt/rocm /opt/rocm-* /etc/apt/sources.list.d/rocm.list \
+                  /etc/apt/sources.list.d/amdgpu.list \
+                  /etc/apt/sources.list.d/amdgpu-proprietary.list \
+                  /etc/apt/keyrings/rocm.gpg /etc/apt/keyrings/amdgpu.gpg; do
+    if [[ -e "${leftover}" ]]; then
+      warn "Removing leftover: ${leftover}"
+      rm -rf "${leftover}" 2>&1 || sudo rm -rf "${leftover}" 2>&1 || warn "Could not remove ${leftover}; remove manually if needed."
+    fi
+  done
+  apt-get update || true
+}
+
+check_existing_rocm_install() {
+  local has_existing=0
+  local reasons=()
+
+  if [[ -d /opt/rocm ]]; then
+    has_existing=1
+    reasons+=("/opt/rocm directory exists")
+  fi
+
+  local rocm_pkgs
+  rocm_pkgs="$(list_installed_rocm_packages)"
+  if [[ -n "${rocm_pkgs}" ]]; then
+    has_existing=1
+    local count
+    count="$(printf '%s\n' "${rocm_pkgs}" | wc -l | tr -d ' ')"
+    reasons+=("${count} ROCm-related package(s) installed (e.g. $(printf '%s\n' "${rocm_pkgs}" | head -n3 | paste -sd, -))")
+  fi
+
+  if [[ "${has_existing}" -eq 0 ]]; then
+    log "No existing ROCm installation detected."
+    return 0
+  fi
+
+  warn "Existing ROCm installation detected:"
+  for r in "${reasons[@]}"; do
+    echo "  - ${r}" >&2
+  done
+
+  local pur="${PURGE_EXISTING_ROCM:-}"
+  if [[ -n "${pur}" ]]; then
+    case "${pur,,}" in
+      y|yes|1|true)
+        log "PURGE_EXISTING_ROCM=${pur} set; purging existing ROCm install before continuing..."
+        purge_existing_rocm
+        return 0
+        ;;
+      n|no|0|false)
+        log "PURGE_EXISTING_ROCM=${pur} set; keeping existing install."
+        return 0
+        ;;
+      *) warn "Unknown PURGE_EXISTING_ROCM='${pur}', falling back to prompt behavior." ;;
+    esac
+  fi
+
+  if [[ -t 0 ]]; then
+    echo "" >&2
+    read -r -p "An existing ROCm install was detected. Remove/purge it before installing? [y/N] " ans
+    case "${ans,,}" in
+      y|yes)
+        purge_existing_rocm
+        ;;
+      *)
+        log "Keeping existing install; continuing may cause package conflicts."
+        ;;
+    esac
+  else
+    warn "No TTY to prompt about purging existing ROCm install."
+    warn "Set PURGE_EXISTING_ROCM=yes to purge or PURGE_EXISTING_ROCM=no to keep it, non-interactively."
+  fi
 }
 
 add_rocm_repo() {
@@ -457,10 +563,12 @@ MSG
 }
 
 main() {
+  echo "WARNING: This script is AI-generated and provided \"as is\". Use at your own risk. Review before running." >&2
   require_root
   check_ubuntu_noble
   show_gpu_info
   install_prereqs
+  check_existing_rocm_install
   add_rocm_repo
   install_rocm_packages
   check_bios_bar_warnings

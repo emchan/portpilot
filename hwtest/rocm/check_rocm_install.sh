@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -u
+
+# WARNING: This script is AI-generated and provided "as is". Use at your own risk. Review before running.
 # Check for a "proper" ROCm install (best-effort sanity checks)
 
 log()  { printf '\n==> %s\n' "$*"; }
@@ -194,6 +196,7 @@ summary() {
 }
 
 main() {
+  echo "WARNING: This script is AI-generated and provided "as is". Use at your own risk. Review before running." >&2
   print_header
   check_os
   check_paths

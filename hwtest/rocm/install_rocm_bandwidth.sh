@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# WARNING: This script is AI-generated and provided "as is". Use at your own risk. Review before running with elevated privileges.
+
 # Install ROCm bandwidth / validation tools (best effort) on Ubuntu.
 # Common tools:
 # - rocBandwidthTest (bandwidth test utility)
@@ -259,10 +261,81 @@ Examples (after install/build, names may vary):
 MSG
 }
 
+check_existing_bandwidth_install() {
+  local found_any=0
+  local found_items=()
+
+  if command -v rocBandwidthTest >/dev/null 2>&1; then
+    found_items+=("rocBandwidthTest ($(command -v rocBandwidthTest))")
+    found_any=1
+  fi
+  if command -v rocbandwidthtest >/dev/null 2>&1; then
+    found_items+=("rocbandwidthtest ($(command -v rocbandwidthtest))")
+    found_any=1
+  fi
+  # Check common install locations
+  if [[ -x /usr/local/bin/rocBandwidthTest ]]; then
+    found_items+=("/usr/local/bin/rocBandwidthTest")
+    found_any=1
+  fi
+  if compgen -G "/opt/rocm*/bin/*bandwidth*" >/dev/null 2>&1; then
+    while IFS= read -r f; do
+      found_items+=("$f")
+    done < <(ls -1 /opt/rocm*/bin/*bandwidth* 2>&1 | sed -n '1,10p')
+    found_any=1
+  fi
+
+  if [[ "${found_any}" -eq 0 ]]; then
+    return 0
+  fi
+
+  warn "Existing ROCm bandwidth/validation tools appear to be installed:"
+  for it in "${found_items[@]}"; do
+    echo "  - ${it}"
+  done
+
+  local purge="${PURGE_EXISTING_BW:-}"
+  if [[ -n "${purge}" ]]; then
+    case "${purge,,}" in
+      y|yes|1|true)
+        log "PURGE_EXISTING_BW=${purge} set; removing detected files/binaries where safe..."
+        # Try to remove common locations (best effort)
+        sudo rm -f /usr/local/bin/rocBandwidthTest 2>&1 || rm -f /usr/local/bin/rocBandwidthTest 2>&1 || true
+        warn "Package-based installs (apt/dpkg) not auto-purged here; remove manually if needed (e.g. apt remove/purge related packages)."
+        return 0
+        ;;
+      n|no|0|false)
+        log "PURGE_EXISTING_BW=${purge} set; keeping existing install."
+        return 0
+        ;;
+      *) warn "Unknown PURGE_EXISTING_BW='${purge}', ignoring." ;;
+    esac
+  fi
+
+  if [[ -t 0 ]]; then
+    echo ""
+    read -r -p "Purge/remove existing ROCm bandwidth tool installation(s) before continuing? [y/N] " ans
+    case "${ans,,}" in
+      y|yes)
+        log "Removing detected files/binaries where safe..."
+        sudo rm -f /usr/local/bin/rocBandwidthTest 2>&1 || rm -f /usr/local/bin/rocBandwidthTest 2>&1 || true
+        warn "If installed via APT/dpkg, you may also want to run: sudo apt purge <package> (check with dpkg -l | grep -i bandwidth)."
+        ;;
+      *)
+        log "Keeping existing install."
+        ;;
+    esac
+  else
+    warn "No TTY to prompt about purging existing install. Set PURGE_EXISTING_BW=yes/no to control non-interactively."
+  fi
+}
+
 main() {
+  echo "WARNING: This script is AI-generated and provided "as is". Use at your own risk. Review before running." >&2
   require_root
   check_os
   check_rocm
+  check_existing_bandwidth_install
   apt_update_safe
   try_install_bandwidth_tools
 
