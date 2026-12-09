@@ -17,7 +17,51 @@ log() { printf '\n==> %s\n' "$*"; }
 warn() { printf '\n[WARN] %s\n' "$*" >&2; }
 die() { printf '\n[ERROR] %s\n' "$*" >&2; exit 1; }
 
+# True when stdin is interactive. The pty logging wrapper below makes stdin a
+# pty even for piped input, so it records the original state in ROCM_STDIN_TTY.
+stdin_is_tty() {
+  case "${ROCM_STDIN_TTY:-}" in
+    1) return 0 ;;
+    0) return 1 ;;
+  esac
+  [[ -t 0 ]]
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# When logging is enabled, re-run the installer under a pseudo-terminal
+# (script(1)) so TTY-aware tools (apt, dpkg, curl, git) stream live progress
+# instead of disabling it and block-buffering on a pipe. The pty session is
+# captured as the log; the log is sanitized afterwards. Set
+# ROCM_INSTALL_LOG=none to skip logging (and this wrapper).
+if [[ "${ROCM_PTY_WRAPPER:-}" != "1" ]]; then
+  case "${ROCM_INSTALL_LOG:-}" in
+    none|off) ;;
+    *)
+      if command -v script >/dev/null 2>&1; then
+        log_target="${ROCM_INSTALL_LOG:-${PWD}/install_rocm.log}"
+        if ! mkdir -p "$(dirname "${log_target}")" 2>/dev/null; then
+          log_target="${TMPDIR:-/tmp}/install_rocm.log"
+        fi
+        if [[ -t 0 ]]; then stdin_tty=1; else stdin_tty=0; fi
+        export ROCM_PTY_WRAPPER=1 ROCM_STDIN_TTY="${stdin_tty}" ROCM_LOG_TARGET="${log_target}"
+        printf -v pty_cmd '%q ' "${BASH:-/bin/bash}" "${BASH_SOURCE[0]}" "$@"
+        pty_rc=0
+        script -q -e -a -c "${pty_cmd}" "${log_target}" || pty_rc=$?
+        # Make the pty typescript readable: drop script(1) headers, strip ANSI
+        # escape codes and expand carriage returns from progress meters.
+        sed -i -e '/^Script started on /d' -e '/^Script done on /d' \
+               -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\r$//' -e 's/\r/\n/g' \
+               "${log_target}" 2>/dev/null || true
+        chmod 0644 "${log_target}" 2>/dev/null || true
+        if [[ -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+          chown "${SUDO_UID}:${SUDO_GID}" "${log_target}" 2>/dev/null || true
+        fi
+        exit "${pty_rc}"
+      fi
+      ;;
+  esac
+fi
 
 # Mirror all output (stdout+stderr) to a log file while keeping it on screen.
 # Default: ./install_rocm.log in the current directory (falls back to
@@ -31,6 +75,19 @@ setup_logging() {
       return 0
       ;;
   esac
+
+  # Under the pty wrapper, output is already live and captured by script(1);
+  # only print the run header here.
+  if [[ "${ROCM_PTY_WRAPPER:-}" == "1" ]]; then
+    LOG_FILE="${ROCM_LOG_TARGET:-}"
+    printf '\n============================================================\n'
+    printf ' install_rocm.sh started: %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')"
+    printf ' command: %s\n' "$*"
+    printf ' user: %s (EUID=%s)\n' "$(id -un 2>/dev/null || echo unknown)" "${EUID}"
+    printf ' log: %s (pty capture)\n' "${LOG_FILE:-<none>}"
+    printf '============================================================\n'
+    return 0
+  fi
 
   LOG_FILE="${ROCM_INSTALL_LOG:-${PWD}/install_rocm.log}"
 
@@ -304,7 +361,7 @@ check_existing_rocm_install() {
     esac
   fi
 
-  if [[ -t 0 ]]; then
+  if stdin_is_tty; then
     echo "" >&2
     read -r -p "An existing ROCm install was detected. Remove/purge it before installing? [y/N] " ans
     case "${ans,,}" in
@@ -635,6 +692,23 @@ raise SystemExit(main())
 PY
 }
 
+# Run a command, streaming its output live while capturing it in the variable
+# named by $1 (the command's exit code is returned). Keeps long amdgpu-install /
+# apt runs from looking silent when their output would otherwise be captured.
+run_streaming() {
+  local __var="$1"; shift
+  local __tmp __rc=0
+  __tmp="$(mktemp "${TMPDIR:-/tmp}/install_rocm_cmd.XXXXXX")"
+  if "$@" 2>&1 | tee "${__tmp}"; then
+    __rc=0
+  else
+    __rc=${PIPESTATUS[0]}
+  fi
+  printf -v "${__var}" '%s' "$(cat "${__tmp}" 2>/dev/null || true)"
+  rm -f "${__tmp}"
+  return "${__rc}"
+}
+
 add_rocm_repo() {
   # ROCm repository setup for Ubuntu 24.04 (noble).
   # AMD’s installer package/versioning changes over time; this fetches the current
@@ -690,7 +764,7 @@ add_rocm_repo() {
         y|yes|1|true) use_gfx_override=1 ;;
         n|no|0|false) use_gfx_override=0 ;;
         *)
-          if [[ -t 0 ]]; then
+          if stdin_is_tty; then
             read -r -p "AMD APU/iGPU detected. Install with the ${gfx_target} override (amdgpu-install --gfxversion=${gfx_target}) instead of generic ROCm packages? [Y/n] " ans
             case "${ans,,}" in
               n|no) use_gfx_override=0 ;;
@@ -709,8 +783,7 @@ add_rocm_repo() {
 
   local out rc
   rc=0
-  out="$(amdgpu-install --usecase=rocm --no-dkms -y "${gfx_args[@]}" 2>&1)" || rc=$?
-  echo "$out"
+  run_streaming out amdgpu-install --usecase=rocm --no-dkms -y "${gfx_args[@]}" || rc=$?
   if echo "$out" | grep -qiE "Bar size smaller than needed for binary header|All AMD devices failed IP discovery|No AMD GPU detected for auto-detection"; then
     echo "" >&2
     echo "WARNING/ERROR indicators from amdgpu-install:" >&2
@@ -731,7 +804,7 @@ add_rocm_repo() {
     if [[ -z "${fb}" ]]; then
       if is_apu_igpu; then
         warn "Known APU/iGPU IP-discovery limitation; continuing with the ROCm install."
-      elif [[ -t 0 ]]; then
+      elif stdin_is_tty; then
         read -r -p "Continue with a generic ROCm install anyway? [y/N] " ans
         case "${ans,,}" in
           y|yes) warn "Continuing with generic ROCm install as requested (may not work correctly)." ;;
@@ -746,13 +819,12 @@ add_rocm_repo() {
     if [[ "${#gfx_args[@]}" -gt 0 ]]; then
       warn "amdgpu-install with --gfxversion=${gfx_target} failed (rc=$rc). Retrying with generic ROCm packages (--no-dkms)..."
       rc=0
-      out="$(amdgpu-install --usecase=rocm --no-dkms -y 2>&1)" || rc=$?
+      run_streaming out amdgpu-install --usecase=rocm --no-dkms -y || rc=$?
     else
       warn "amdgpu-install with --no-dkms failed (rc=$rc). Retrying without --no-dkms flag..."
       rc=0
-      out="$(amdgpu-install --usecase=rocm -y 2>&1)" || rc=$?
+      run_streaming out amdgpu-install --usecase=rocm -y || rc=$?
     fi
-    echo "$out"
     if echo "$out" | grep -qiE "Bar size smaller than needed for binary header|All AMD devices failed IP discovery|No AMD GPU detected for auto-detection"; then
       echo "" >&2
       echo "WARNING/ERROR indicators from amdgpu-install (retry):" >&2
@@ -766,7 +838,7 @@ add_rocm_repo() {
         esac
       elif is_apu_igpu; then
         warn "Known APU/iGPU IP-discovery limitation; continuing with the ROCm install."
-      elif [[ -t 0 ]]; then
+      elif stdin_is_tty; then
         read -r -p "Continue with a generic ROCm install anyway? [y/N] " ans
         case "${ans,,}" in
           y|yes) warn "Continuing with generic ROCm install as requested." ;;
@@ -956,7 +1028,7 @@ ask_build_from_source_bw() {
     esac
   fi
 
-  if [[ ! -t 0 ]]; then
+  if ! stdin_is_tty; then
     warn "No TTY available to prompt; skipping build-from-source. Set BUILD_FROM_SOURCE=yes to force."
     return 1
   fi
@@ -996,7 +1068,7 @@ build_rocbandwidthtest_from_source_bw() {
           y|yes|1|true) sudo rm -rf "${src_dir}" 2>&1 || rm -rf "${src_dir}" 2>&1 || die "Failed to remove ${src_dir}." ;;
           *) die "Cannot proceed with non-writable ${src_dir}. Set CLEAN_SRC_DIR=yes to auto-remove or remove it manually (sudo rm -rf ${src_dir})." ;;
         esac
-      elif [[ -t 0 ]]; then
+      elif stdin_is_tty; then
         read -r -p "Remove and re-clone ${src_dir}? [y/N] " ans
         case "${ans,,}" in
           y|yes) sudo rm -rf "${src_dir}" 2>&1 || rm -rf "${src_dir}" 2>&1 || die "Failed to remove ${src_dir}." ;;
@@ -1019,7 +1091,7 @@ build_rocbandwidthtest_from_source_bw() {
           y|yes|1|true) sudo rm -rf "${src_dir}" 2>&1 || rm -rf "${src_dir}" 2>&1 || die "Failed to remove ${src_dir}." ;;
           *) die "Refusing to overwrite ${src_dir}. Set CLEAN_SRC_DIR=yes or remove it manually (sudo rm -rf ${src_dir})." ;;
         esac
-      elif [[ -t 0 ]]; then
+      elif stdin_is_tty; then
         read -r -p "Remove existing ${src_dir} and clone fresh? [y/N] " ans
         case "${ans,,}" in
           y|yes) sudo rm -rf "${src_dir}" 2>&1 || rm -rf "${src_dir}" 2>&1 || die "Failed to remove ${src_dir}." ;;
@@ -1119,7 +1191,7 @@ main() {
           warn "Reboot after changing settings, then re-run."
         fi
         if [[ "${apu_continue}" -eq 1 ]]; then
-          if [[ -t 0 ]]; then
+          if stdin_is_tty; then
             read -r -p "Continue with the installer? [Y/n] " ans
             case "${ans,,}" in
               n|no)
@@ -1132,7 +1204,7 @@ main() {
           else
             warn "Continuing with the install (non-interactive default for APU/iGPU)."
           fi
-        elif [[ -t 0 ]]; then
+        elif stdin_is_tty; then
           read -r -p "Stop the installer now? [Y/n] " ans
           case "${ans,,}" in
             n|no)
