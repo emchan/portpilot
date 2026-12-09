@@ -7,7 +7,8 @@ Scripts to install ROCm tooling and run basic bandwidth/health checks on Ubuntu 
 - `install_rocm.sh` — Combined installer: installs ROCm on Ubuntu (AMD `amdgpu-install` for noble, latest installer `.deb`) then attempts to install ROCm bandwidth/validation tools via APT and optionally build `rocBandwidthTest` from source. Adds user to `video`/`render` groups and prints verification steps. Reboot recommended after install.
 - `install_bandwidth_package.sh` — Best-effort install of ROCm bandwidth/validation packages via APT (e.g. `rocbandwidthtest`, `rocm-bandwidth-test`, `rocm-validation-suite`, `rvs`) if available in configured repos.
 - `test-rocm-bandwidth.sh` — Runs a quick test sweep and prints a summary table: system info, ROCm/GPU detection, CPU-CPU memory copy benchmark, and notes about CPU-GPU/GPU-GPU (needs `rocBandwidthTest` for accurate numbers). Attempts size-focused CPU-GPU notes around reported VRAM when possible.
-- `check_vulkan.sh` — Read-only Vulkan capability check: AMD GPU and DRM render nodes, Vulkan loader and driver packages, ICD manifests and the driver libraries they reference, environment overrides, and a `vulkaninfo --summary` device report when `vulkan-tools` is installed. It also reports hardware capabilities: GPU compute units (via `rocminfo`/`clinfo`), memory clock, Vulkan memory heaps (dedicated VRAM vs shared host memory) with budgets and the largest single allocation, and datatype-related device features/extensions (fp16/bf16/fp8/int8/int64, 16-bit storage, cooperative matrix). Prints `[OK]`/`[WARN]`/`[FAIL]`, summarizes failures with remediation, and exits `0` (OK), `1` (warnings) or `2` (failures).
+- `check_vulkan.sh` — Read-only Vulkan capability check: AMD GPU and DRM render nodes, Vulkan loader and driver packages, ICD manifests and the driver libraries they reference, environment overrides, and a `vulkaninfo --summary` device report when `vulkan-tools` is installed. It also reports hardware capabilities: GPU compute units (via `rocminfo`/`clinfo`), memory clock, Vulkan memory heaps (dedicated VRAM vs shared host memory) with budgets and the largest single allocation, and datatype-related device features/extensions (fp16/bf16/fp8/int8/int64, 16-bit storage, cooperative matrix). When `memory_test_vulkan.sh` is next to it, it also runs that probe in `--quick` mode (real allocation test plus one 256 MiB bandwidth measurement) so the check finishes in a couple of seconds. Prints `[OK]`/`[WARN]`/`[FAIL]`, summarizes failures with remediation, and exits `0` (OK), `1` (warnings) or `2` (failures).
+- `memory_test_vulkan.sh` — Advanced Vulkan memory tests: probes the largest real allocation on the dedicated (device-local) and shared host (host-visible) heaps, then sweeps buffer sizes (64 B, 4 KiB, 64 KiB, 256 KiB, 512 KiB, 1 MiB, 4 MiB, 16 MiB, 32 MiB, 64 MiB, 128 MiB, 256 MiB) measuring buffer copy (read+write), the read and write streams of the copy, and fill (pure write), plus CPU read/write through mapped host memory. The dedicated-memory figure at each size is the reference and shared-heap results are shown as signed degradation from it. `--quick` runs a single 256 MiB size. Env: `VK_ALLOC_TEST_MAX_MB`, `VK_BW_MAX_MB`, `VK_BW_ITERS`, `VK_SIZES`; requires `cc` and `libvulkan-dev`. Prints `[OK]`/`[WARN]`/`[FAIL]`, summarizes failures with remediation, and exits `0` (OK), `1` (warnings) or `2` (failures).
 
 ## Typical usage
 
@@ -33,13 +34,21 @@ bash ./check_vulkan.sh
 ```
 Installs nothing; for the full device report install `vulkan-tools` (`sudo apt install vulkan-tools`).
 
-### 4) (Optional) Install bandwidth/validation tools
+### 4) Advanced Vulkan memory tests (optional)
+Runs the full allocation probe and bandwidth size sweep (needs `cc` and `libvulkan-dev`):
+```bash
+bash ./memory_test_vulkan.sh
+# or a fast single-size run:
+bash ./memory_test_vulkan.sh --quick
+```
+
+### 5) (Optional) Install bandwidth/validation tools
 Requires ROCm repos configured.
 ```bash
 sudo bash ./install_bandwidth_package.sh
 ```
 
-### 5) Run bandwidth test helper
+### 6) Run bandwidth test helper
 ```bash
 bash ./test-rocm-bandwidth.sh
 ```
@@ -57,11 +66,44 @@ bash ./test-rocm-bandwidth.sh
 - On APUs/iGPUs the installer offers `amdgpu-install --gfxversion=gfx1103` (AMD's targeted package set) instead of generic ROCm packages, defaulting to yes -- but only when `amdrocm-gfx1103` actually exists in the configured repositories (it does not in every ROCm repo; then it warns and uses the generic packages). Control it with `GFX_OVERRIDE=yes|no` and `GFX_OVERRIDE_TARGET=<gfx target>`; if the targeted install fails it falls back to the generic package set.
 - If the AMDGPU/ROCm apt repo lists or keyring are missing (e.g. removed by an earlier purge), `install_rocm.sh` restores them by reinstalling the `amdgpu-install` package before continuing, so `amdrocm`/`rocm` packages can be resolved again.
 - ROCm support for laptop/iGPU APUs can be version/kernel sensitive; verify against AMD documentation for your ROCm release.
-- `check_rocm_install.sh` is a read-only health check (paths, packages, version, binaries, kernel driver, `/dev/kfd` and render nodes, user groups, `rocminfo`/`rocm-smi`, and AMD GPU BAR sizing). It prints `[OK]`/`[WARN]`/`[FAIL]` and exits `0` (OK), `1` (warnings) or `2` (failures). Run it with `sudo` to evaluate VRAM vs BAR0; on APU/iGPU systems a small BAR0 is reported as a known limitation, not a failure. `PCI_SYSFS_DIR` and `ASSUME_APU_IGPU=yes|no` can override the sysfs tree and APU detection.
+- `check_rocm_install.sh` is a read-only health check (paths, packages, version, binaries, optional bandwidth test tools like `rocBandwidthTest`/BabelStream, kernel driver, `/dev/kfd` and render nodes, user groups, `rocminfo`/`rocm-smi`, and AMD GPU BAR sizing). It prints `[OK]`/`[WARN]`/`[FAIL]` and exits `0` (OK), `1` (warnings) or `2` (failures). Run it with `sudo` to evaluate VRAM vs BAR0; on APU/iGPU systems a small BAR0 is reported as a known limitation, not a failure. `PCI_SYSFS_DIR` and `ASSUME_APU_IGPU=yes|no` can override the sysfs tree and APU detection.
 - `test-rocm-bandwidth.sh` reports **dedicated VRAM** (best effort via `rocm-smi`) and **total system memory** in its summary table.
 - If `rocBandwidthTest` is not installed, CPU-GPU and GPU-GPU numeric bandwidth tests will be skipped/not available.
 - Both installers are AI-generated and provided “as is”; review them before running with `sudo`. See `## Caveats`.
 - `install_bandwidth_package.sh` detects existing `rocBandwidthTest` installs and asks to purge them (`PURGE_EXISTING_BW=yes|no` for non-interactive use).
+
+## Example results (Radeon 780M / Phoenix3, Ubuntu 24.04)
+
+Measured with `check_vulkan.sh` (capabilities) and `memory_test_vulkan.sh` (bandwidth) on an AMD Ryzen 7 260 APU (16 CPU threads, 46.8 GiB RAM, Ubuntu 24.04.5, Mesa 25.2.8):
+
+| Capability | Result |
+|---|---|
+| GPU compute units | 12 |
+| Vulkan device | AMD Radeon 780M Graphics (RADV PHOENIX), Vulkan 1.4.318 |
+| `maxMemoryAllocationSize` | 4.0 GiB |
+| Heap 1 — dedicated VRAM (device-local) | 26.3 GiB total, 26.0 GiB budget |
+| Heap 0 — shared with host (host-visible) | 13.1 GiB total, 13.0 GiB budget |
+| Largest single allocation | 4.0 GiB on both heaps (driver cap) |
+| Copy bandwidth (read+write) | 66.9 GiB/s dedicated, 66.0 GiB/s shared |
+| Fill bandwidth (pure write) | 76.5 GiB/s dedicated, 73.8 GiB/s shared |
+| Shared-memory penalty (≥ 4 MiB, average vs dedicated) | copy −0.0%, fill −0.1% (expected on an APU: both heaps are system RAM) |
+| CPU write to mapped host memory | ~41–58 GiB/s (varies) |
+| CPU read from mapped host memory | ~260 MiB/s |
+
+Notes: bandwidth figures are best-of-5 and vary between runs. This is an APU, so both heaps are system RAM; a discrete GPU with its own VRAM will report different numbers. The one clear shared-memory penalty is CPU access: reading mapped host-visible memory is uncached and ~250× slower than GPU copy. BAR0 is 256 MiB while IP discovery reads 16 GiB of UMA frame buffer as VRAM, which is the known iGPU BAR0 limitation described above.
+
+## iGPU limitations and remediation
+
+On AMD APU/iGPU systems (e.g. Radeon 780M / gfx1103) the GPU is integrated into the CPU package:
+
+- **Fixed, small BAR0 aperture.** The iGPU reports its UMA frame buffer as VRAM (16 GiB on this machine), but BAR0 is a fixed 256 MiB window. AMD's IP discovery therefore prints `Bar size smaller than needed for binary header`, `All AMD devices failed IP discovery` or `No AMD GPU detected for auto-detection`, even when the BIOS has Above 4G Decoding and Resizable BAR enabled. AMD's release notes state the installation can still complete.
+  - Remediation: if `rocminfo` already lists the GPU, continue with `FALLBACK_GENERIC_ROCM=yes`, or call `amdgpu-install --gfxversion=<target>` directly (only works when the repo publishes an `amdrocm-<target>` meta-package), or disable the iGPU in BIOS when a discrete GPU is present. Enabling Above 4G Decoding / Resizable BAR will **not** enlarge the iGPU's BAR.
+- **Resizable BAR does not apply to integrated GPUs**, so that BIOS setting has no effect on the iGPU.
+- **UMA frame buffer sizing.** The BIOS/UMA carveout is what IP discovery reads as VRAM. Reducing it in BIOS lowers the reported VRAM, but BAR0 stays fixed; it may make the numbers match while also reducing GPU memory available to the driver.
+- **Shared memory (GTT) is not slower for GPU work on an APU** - both heaps are the same system RAM, and the measured copy/fill difference is within noise. The real penalty is CPU access: reading mapped host-visible memory is uncached and slow (~260 MiB/s measured, ~250× slower than GPU copy), so stage through a cached copy instead.
+- **gfx target support varies by ROCm version.** If a framework does not recognize gfx1103, `HSA_OVERRIDE_GFX_VERSION=11.0.0` is the common 780M workaround; newer ROCm releases ship the gfx1103 target directly.
+- **Permissions:** the user must be in the `render` (and `video`) group, and `/dev/kfd` plus `/dev/dri/renderD*` must be accessible.
+- **ROCm support for APUs is version/kernel sensitive** - verify against AMD documentation for your release.
 
 ## Caveats
 

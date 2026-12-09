@@ -21,6 +21,8 @@ fail() { printf '    [FAIL] %s\n' "$*" >&2; }
 
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 FAILS=0
 WARNS=0
 FAIL_MESSAGES=()
@@ -372,6 +374,25 @@ check_capabilities() {
   rm -f "$tmp"
 }
 
+# Basic memory tests: delegate to memory_test_vulkan.sh in quick mode so this
+# check stays fast. The advanced size sweep lives in memory_test_vulkan.sh.
+check_memory_tests() {
+  log "Vulkan memory tests (basic)"
+  local helper="${SCRIPT_DIR}/memory_test_vulkan.sh"
+  if [[ ! -f "$helper" ]]; then
+    info "memory_test_vulkan.sh not found next to this script; skipping allocation/bandwidth tests"
+    return 0
+  fi
+
+  local out rc=0
+  out="$(bash "$helper" --quick 2>&1)" || rc=$?
+  printf '%s\n' "$out" | sed 's/^/    /'
+  if [[ "$rc" -ne 0 ]]; then
+    warn "memory_test_vulkan.sh --quick exited with rc=$rc"
+    mark_warn
+  fi
+}
+
 summary() {
   log "Summary"
   echo "  Failures: ${FAILS}"
@@ -417,6 +438,7 @@ main() {
   check_env
   check_vulkaninfo
   check_capabilities
+  check_memory_tests
   summary
 }
 

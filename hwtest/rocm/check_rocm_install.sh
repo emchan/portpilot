@@ -173,6 +173,42 @@ check_binaries() {
   fi
 }
 
+check_bandwidth_tools() {
+  log "Bandwidth test tools (optional)"
+  local found=0 b pkg
+
+  for b in rocBandwidthTest rocbandwidthtest; do
+    if have_cmd "$b"; then
+      ok "$b: $(command -v "$b")"
+      found=1
+    fi
+  done
+  if [[ -x /opt/rocm/bin/rocBandwidthTest ]]; then
+    ok "rocBandwidthTest: /opt/rocm/bin/rocBandwidthTest"
+    found=1
+  fi
+
+  for b in babelstream BabelStream hip-stream; do
+    if have_cmd "$b"; then
+      ok "$b: $(command -v "$b")"
+      found=1
+    fi
+  done
+
+  for pkg in rocbandwidthtest rocm-bandwidth-test; do
+    if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
+      ok "package installed: ${pkg}"
+      found=1
+    fi
+  done
+
+  if [[ "$found" -eq 0 ]]; then
+    info "rocBandwidthTest and BabelStream not found"
+    info "  install: sudo bash ./install_bandwidth_package.sh"
+    info "  or build BabelStream: https://github.com/UoB-HPC/BabelStream"
+  fi
+}
+
 check_rocm_version() {
   log "ROCm version"
   local v=""
@@ -433,6 +469,7 @@ main() {
   check_paths
   check_packages
   check_binaries
+  check_bandwidth_tools
   check_rocm_version
   check_kernel_driver
   check_devices
