@@ -5,9 +5,9 @@ Scripts to install ROCm tooling and run basic bandwidth/health checks on Ubuntu 
 ## Files
 
 - `install_rocm.sh` — Combined installer: installs ROCm on Ubuntu (AMD `amdgpu-install` for noble, latest installer `.deb`) then attempts to install ROCm bandwidth/validation tools via APT and optionally build `rocBandwidthTest` from source. Adds user to `video`/`render` groups and prints verification steps. Reboot recommended after install.
-- `install_opencode_service.sh` — Install and enable a systemd service to run `opencode serve` (configurable via env vars like `OPENCODE_HOST`, `OPENCODE_PORT`, `OPENCODE_USER`).
 - `install_bandwidth_package.sh` — Best-effort install of ROCm bandwidth/validation packages via APT (e.g. `rocbandwidthtest`, `rocm-bandwidth-test`, `rocm-validation-suite`, `rvs`) if available in configured repos.
 - `test-rocm-bandwidth.sh` — Runs a quick test sweep and prints a summary table: system info, ROCm/GPU detection, CPU-CPU memory copy benchmark, and notes about CPU-GPU/GPU-GPU (needs `rocBandwidthTest` for accurate numbers). Attempts size-focused CPU-GPU notes around reported VRAM when possible.
+- `check_vulkan.sh` — Read-only Vulkan capability check: AMD GPU and DRM render nodes, Vulkan loader and driver packages, ICD manifests and the driver libraries they reference, environment overrides, and a `vulkaninfo --summary` device report when `vulkan-tools` is installed. It also reports hardware capabilities: GPU compute units (via `rocminfo`/`clinfo`), memory clock, Vulkan memory heaps (dedicated VRAM vs shared host memory) with budgets and the largest single allocation, and datatype-related device features/extensions (fp16/bf16/fp8/int8/int64, 16-bit storage, cooperative matrix). Prints `[OK]`/`[WARN]`/`[FAIL]`, summarizes failures with remediation, and exits `0` (OK), `1` (warnings) or `2` (failures).
 
 ## Typical usage
 
@@ -27,23 +27,21 @@ rocm-smi
 bash ./check_rocm_install.sh
 ```
 
-### 3) (Optional) Install bandwidth/validation tools
+### 3) Check Vulkan capability (optional)
+```bash
+bash ./check_vulkan.sh
+```
+Installs nothing; for the full device report install `vulkan-tools` (`sudo apt install vulkan-tools`).
+
+### 4) (Optional) Install bandwidth/validation tools
 Requires ROCm repos configured.
 ```bash
 sudo bash ./install_bandwidth_package.sh
 ```
 
-### 4) Run bandwidth test helper
+### 5) Run bandwidth test helper
 ```bash
 bash ./test-rocm-bandwidth.sh
-```
-
-### 5) (Optional) Install OpenCode as a systemd service
-Defaults run `opencode serve` on `127.0.0.1:4096` as user `emchan` (edit script or override env vars).
-```bash
-sudo bash ./install_opencode_service.sh
-sudo systemctl status opencode.service
-sudo journalctl -u opencode.service -f
 ```
 
 ## Notes
