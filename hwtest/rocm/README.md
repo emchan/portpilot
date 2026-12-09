@@ -49,6 +49,8 @@ sudo journalctl -u opencode.service -f
 ## Notes
 
 - `install_rocm.sh` detects an existing ROCm install (via `/opt/rocm` and installed `rocm*`/`amdrocm*` packages) and asks whether to **purge it** before installing. Answer `y` to run a best-effort purge (removes detected packages plus leftover `/opt/rocm*` trees and ROCm/AMDGPU apt repo files). Control it non-interactively with `PURGE_EXISTING_ROCM=yes` or `PURGE_EXISTING_ROCM=no`.
+- `install_rocm.sh` runs the same read-only BAR/IP-discovery checks as AMD's `amd-ip-discovery` helper right after the `lspci` GPU listing (before installing anything), and again whenever BAR/IP-discovery warnings appear. It prints a per-GPU table: BDF, device ID, BAR0 size, VRAM (from BAR5), required BAR0 size (`VRAM - 64 KiB + 12`), and the verdict (including binary/discovery-table signature and checksum validation when BAR0 is large enough).
+- If those early checks fail, the installer warns you to stop and asks `Stop the installer now? [Y/n]` (default = stop). In non-interactive runs it stops automatically. Set `FALLBACK_GENERIC_ROCM=yes` to continue anyway with a generic ROCm install.
 - ROCm support for laptop/iGPU APUs can be version/kernel sensitive; verify against AMD documentation for your ROCm release.
 - `test-rocm-bandwidth.sh` reports **dedicated VRAM** (best effort via `rocm-smi`) and **total system memory** in its summary table.
 - If `rocBandwidthTest` is not installed, CPU-GPU and GPU-GPU numeric bandwidth tests will be skipped/not available.

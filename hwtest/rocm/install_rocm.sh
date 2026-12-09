@@ -169,6 +169,199 @@ check_existing_rocm_install() {
   fi
 }
 
+# Re-run the same read-only checks that amdgpu-install uses (see
+# /usr/share/amdgpu-install/amd-ip-discovery/) and print the per-GPU results.
+# Override PCI_SYSFS_DIR to point at a different sysfs tree (for testing).
+print_bar_diagnostics() {
+  log "AMD GPU BAR / IP-discovery checks (same logic as amdgpu-install, read-only)..."
+  if ! command -v python3 >/dev/null 2>&1; then
+    warn "python3 not found; cannot re-run BAR/IP-discovery checks."
+    return 0
+  fi
+
+  PCI_SYSFS_DIR="${PCI_SYSFS_DIR:-/sys/bus/pci/devices}" python3 - <<'PY'
+import os
+import struct
+
+base = os.environ.get("PCI_SYSFS_DIR", "/sys/bus/pci/devices")
+AMD_VENDOR_ID = 0x1002
+BINARY_SIGNATURE = 0x28211407
+DISCOVERY_TABLE_SIGNATURE = 0x53445049
+DISCOVERY_TMR_OFFSET = 64 * 1024          # 64 KiB from end of VRAM
+MEM_SIZE_OFF = 0xde3 * 4                  # MM_RCC_CONFIG_MEMSIZE * 4
+
+
+def human(n):
+    if n is None:
+        return "-"
+    n = int(n)
+    units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    v = float(n)
+    for u in units:
+        if v < 1024 or u == units[-1]:
+            return f"{v:.0f} {u}" if u == "B" else f"{v:.1f} {u}"
+        v /= 1024
+    return f"{n} B"
+
+
+def read_text(path):
+    try:
+        with open(path, "r") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def read_int(path):
+    t = read_text(path)
+    if t is None:
+        return None
+    try:
+        return int(t, 0)
+    except ValueError:
+        return None
+
+
+def pread(path, count, offset):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        return os.pread(fd, count, offset)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def read_u32(path, offset):
+    b = pread(path, 4, offset)
+    return struct.unpack("<I", b)[0] if b is not None and len(b) == 4 else None
+
+
+def read_u16(path, offset):
+    b = pread(path, 2, offset)
+    return struct.unpack("<H", b)[0] if b is not None and len(b) == 2 else None
+
+
+def bar_size(path):
+    try:
+        return os.stat(path).st_size
+    except OSError:
+        return None
+
+
+def explain():
+    print("  Checks performed (mirroring /usr/share/amdgpu-install/amd-ip-discovery):")
+    print(f"    - Enumerate AMD PCI devices in {base} (vendor 0x1002)")
+    print("    - Read VRAM size from BAR5 (resource5) at offset 0x%x (MM_RCC_CONFIG_MEMSIZE*4)" % MEM_SIZE_OFF)
+    print("    - Compute discovery header offset = VRAM - %d bytes (DISCOVERY_TMR_OFFSET)" % DISCOVERY_TMR_OFFSET)
+    print("    - Require BAR0 (resource0) size >= header offset + 12 bytes")
+    print("    - If readable, validate binary signature 0x%08x, checksum, and discovery-table signature 0x%08x"
+          % (BINARY_SIGNATURE, DISCOVERY_TABLE_SIGNATURE))
+    print("")
+
+
+def classify(devdir):
+    """Return (bar0, vram, required, verdict) for one PCI device dir."""
+    res0 = os.path.join(devdir, "resource0")
+    res5 = os.path.join(devdir, "resource5")
+    b0 = bar_size(res0)
+
+    if b0 is None:
+        return b0, None, None, "SKIP: no resource0 (not an AMD gfx device)"
+    if not os.path.exists(res5):
+        return b0, None, None, "SKIP: no resource5 (not an AMD gfx device)"
+
+    raw = read_u32(res5, MEM_SIZE_OFF)
+    if raw is None:
+        return b0, None, None, "FAIL: cannot read BAR5 VRAM size (permissions?)"
+    if raw == 0xFFFFFFFF:
+        return b0, None, None, "FAIL: VRAM size reads as -1"
+
+    vram = raw * 1024 * 1024
+    if vram < DISCOVERY_TMR_OFFSET:
+        return b0, vram, None, "FAIL: VRAM too small to contain discovery data"
+
+    header_off = vram - DISCOVERY_TMR_OFFSET
+    required = header_off + 12
+    if b0 < required:
+        return (b0, vram, required,
+                "FAIL: BAR0 too small (have %s, need %s) -> enable Above 4G Decoding / Resizable BAR, disable CSM"
+                % (human(b0), human(required)))
+
+    sig = read_u32(res0, header_off)
+    if sig is None:
+        return b0, vram, required, "FAIL: cannot read BAR0 binary header (permissions?)"
+    if sig != BINARY_SIGNATURE:
+        return b0, vram, required, "FAIL: bad binary signature 0x%08X" % sig
+
+    bin_size = read_u16(res0, header_off + 10)
+    bin_checksum = read_u16(res0, header_off + 8)
+    if bin_size is None or bin_checksum is None or bin_size < 10:
+        return b0, vram, required, "FAIL: invalid binary header size/checksum fields"
+    body = pread(res0, bin_size - 10, header_off + 10)
+    if body is None or len(body) != bin_size - 10:
+        return b0, vram, required, "FAIL: cannot read binary header checksum data"
+    calc = sum(body) & 0xFFFF
+    if calc != bin_checksum:
+        return b0, vram, required, "FAIL: binary checksum mismatch (calc 0x%04X, header 0x%04X)" % (calc, bin_checksum)
+
+    tbl_off = read_u16(res0, header_off + 12)
+    tbl_size = read_u16(res0, header_off + 16)
+    if not tbl_off:
+        return b0, vram, required, "FAIL: discovery table offset is zero"
+    if not tbl_size:
+        return b0, vram, required, "FAIL: discovery table size is zero"
+    tsig = read_u32(res0, header_off + tbl_off)
+    if tsig is None:
+        return b0, vram, required, "FAIL: cannot read discovery table"
+    if tsig != DISCOVERY_TABLE_SIGNATURE:
+        return b0, vram, required, "FAIL: bad discovery-table signature 0x%08X" % tsig
+    return b0, vram, required, "OK: IP discovery data is valid"
+
+
+def main():
+    explain()
+    try:
+        entries = sorted(os.listdir(base))
+    except OSError as e:
+        print(f"  [WARN] Cannot read {base}: {e}")
+        return 0
+
+    rows = []
+    for bdf in entries:
+        devdir = os.path.join(base, bdf)
+        if not os.path.isdir(devdir):
+            continue
+        if read_int(os.path.join(devdir, "vendor")) != AMD_VENDOR_ID:
+            continue
+        device = read_int(os.path.join(devdir, "device"))
+        b0, vram, required, verdict = classify(devdir)
+        rows.append((bdf, device, b0, vram, required, verdict))
+
+    if not rows:
+        print("  Result: no AMD PCI devices (vendor 0x1002) found; checks did not run.")
+        return 0
+
+    print("  %-16s %-8s %-12s %-12s %-12s %s" % ("BDF", "Device", "BAR0", "VRAM", "Required", "Result"))
+    print("  " + "-" * 100)
+    failed = False
+    for bdf, device, b0, vram, required, verdict in rows:
+        dev = ("0x%04X" % device) if device is not None else "-"
+        print("  %-16s %-8s %-12s %-12s %-12s %s"
+              % (bdf, dev, human(b0), human(vram), human(required), verdict))
+        if verdict.startswith("FAIL"):
+            failed = True
+    print("")
+    return 2 if failed else 0
+
+
+raise SystemExit(main())
+PY
+}
+
 add_rocm_repo() {
   # ROCm repository setup for Ubuntu 24.04 (noble).
   # AMD’s installer package/versioning changes over time; this fetches the current
@@ -201,6 +394,7 @@ add_rocm_repo() {
     echo "  2. Enable \"Resizable BAR\" (Re-Size BAR) if available" >&2
     echo "  3. Disable \"Compatibility Support Module\" (CSM) / use UEFI mode" >&2
     echo "" >&2
+    print_bar_diagnostics || true
     local fb="${FALLBACK_GENERIC_ROCM:-}"
     if [[ -n "${fb}" ]]; then
       case "${fb,,}" in
@@ -229,6 +423,7 @@ add_rocm_repo() {
       echo "" >&2
       echo "WARNING/ERROR indicators from amdgpu-install (retry):" >&2
       echo "Common fixes in BIOS/UEFI: enable Above 4G Decoding, enable Resizable BAR, disable CSM." >&2
+      print_bar_diagnostics || true
       local fb2="${FALLBACK_GENERIC_ROCM:-}"
       if [[ -n "${fb2}" ]]; then
         case "${fb2,,}" in
@@ -289,6 +484,7 @@ check_bios_bar_warnings() {
     echo "  2. Enable \"Resizable BAR\" (Re-Size BAR) if available" >&2
     echo "  3. Disable \"Compatibility Support Module\" (CSM) / use UEFI mode" >&2
     echo "" >&2
+    print_bar_diagnostics || true
     echo "Example warning patterns:" >&2
     echo "  - WARNING: Skipping device: ... Bar size smaller than needed for binary header." >&2
     echo "  - ERROR: All AMD devices failed IP discovery." >&2
@@ -567,6 +763,33 @@ main() {
   require_root
   check_ubuntu_noble
   show_gpu_info
+  local fb_early="${FALLBACK_GENERIC_ROCM:-}"
+  if ! print_bar_diagnostics; then
+    case "${fb_early,,}" in
+      y|yes|1|true)
+        warn "FALLBACK_GENERIC_ROCM=${fb_early} set; continuing despite failed BAR/IP-discovery checks."
+        ;;
+      *)
+        echo "" >&2
+        warn "The AMD GPU BAR/IP-discovery checks FAILED (see results above)."
+        warn "It is recommended to STOP the installer now and fix BIOS/UEFI first:"
+        warn "  enable \"Above 4G Decoding\" and \"Resizable BAR\", disable CSM, reboot, then re-run."
+        if [[ -t 0 ]]; then
+          read -r -p "Stop the installer now? [Y/n] " ans
+          case "${ans,,}" in
+            n|no)
+              warn "Continuing anyway at your request; ROCm GPU support may be broken."
+              ;;
+            *)
+              die "Stopped at user request. Fix BIOS/UEFI (Above 4G Decoding / Resizable BAR / CSM) and reboot, then re-run."
+              ;;
+          esac
+        else
+          die "Stopping: BAR/IP-discovery checks failed (non-interactive). Set FALLBACK_GENERIC_ROCM=yes to continue anyway."
+        fi
+        ;;
+    esac
+  fi
   install_prereqs
   check_existing_rocm_install
   add_rocm_repo
