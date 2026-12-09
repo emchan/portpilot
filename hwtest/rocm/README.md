@@ -9,6 +9,7 @@ Scripts to install ROCm tooling and run basic bandwidth/health checks on Ubuntu 
 - `test-rocm-bandwidth.sh` — Runs a quick test sweep and prints a summary table: system info, ROCm/GPU detection, CPU-CPU memory copy benchmark, and notes about CPU-GPU/GPU-GPU (needs `rocBandwidthTest` for accurate numbers). Attempts size-focused CPU-GPU notes around reported VRAM when possible.
 - `check_vulkan.sh` — Read-only Vulkan capability check: AMD GPU and DRM render nodes, Vulkan loader and driver packages, ICD manifests and the driver libraries they reference, environment overrides, and a `vulkaninfo --summary` device report when `vulkan-tools` is installed. It also reports hardware capabilities: GPU compute units (via `rocminfo`/`clinfo`), memory clock, Vulkan memory heaps (dedicated VRAM vs shared host memory) with budgets and the largest single allocation, and datatype-related device features/extensions (fp16/bf16/fp8/int8/int64, 16-bit storage, cooperative matrix). When `memory_test_vulkan.sh` is next to it, it also runs that probe in `--quick` mode (real allocation test plus one 256 MiB bandwidth measurement) so the check finishes in a couple of seconds. Prints `[OK]`/`[WARN]`/`[FAIL]`, summarizes failures with remediation, and exits `0` (OK), `1` (warnings) or `2` (failures).
 - `memory_test_vulkan.sh` — Advanced Vulkan memory tests: probes the largest real allocation on the dedicated (device-local) and shared host (host-visible) heaps, then sweeps buffer sizes (64 B, 4 KiB, 64 KiB, 256 KiB, 512 KiB, 1 MiB, 4 MiB, 16 MiB, 32 MiB, 64 MiB, 128 MiB, 256 MiB) measuring buffer copy (read+write), the read and write streams of the copy, and fill (pure write), plus CPU read/write through mapped host memory. The dedicated-memory figure at each size is the reference and shared-heap results are shown as signed degradation from it. `--quick` runs a single 256 MiB size. Env: `VK_ALLOC_TEST_MAX_MB`, `VK_BW_MAX_MB`, `VK_BW_ITERS`, `VK_SIZES`; requires `cc` and `libvulkan-dev`. Prints `[OK]`/`[WARN]`/`[FAIL]`, summarizes failures with remediation, and exits `0` (OK), `1` (warnings) or `2` (failures).
+- `memory_test_hip.sh` — HIP counterpart of `memory_test_vulkan.sh`: prints the gfx target, integrated/discrete type, compute units, clocks and theoretical peak bandwidth, probes the largest `hipMalloc` (dedicated VRAM) and mapped `hipHostMalloc` (shared host memory) allocation, then sweeps the same buffer sizes measuring copy (read+write), read, write and fill kernels on both heaps plus CPU mapped read/write. Shared-heap averages are reported as degradation from the dedicated heap. `--quick` runs a single 256 MiB size. Env: `HIP_ALLOC_TEST_MAX_MB`, `HIP_BW_MAX_MB`, `HIP_BW_ITERS`, `HIP_SIZES`, `HIPCC`, `HIPCC_FLAGS`; requires `hipcc` and the HIP headers.
 
 ## Typical usage
 
@@ -42,13 +43,21 @@ bash ./memory_test_vulkan.sh
 bash ./memory_test_vulkan.sh --quick
 ```
 
-### 5) (Optional) Install bandwidth/validation tools
+### 5) Advanced HIP memory tests (optional)
+HIP counterpart of the Vulkan probe (needs `hipcc` and the HIP headers):
+```bash
+bash ./memory_test_hip.sh
+# or a fast single-size run:
+bash ./memory_test_hip.sh --quick
+```
+
+### 6) (Optional) Install bandwidth/validation tools
 Requires ROCm repos configured.
 ```bash
 sudo bash ./install_bandwidth_package.sh
 ```
 
-### 6) Run bandwidth test helper
+### 7) Run bandwidth test helper
 ```bash
 bash ./test-rocm-bandwidth.sh
 ```
@@ -91,6 +100,32 @@ Measured with `check_vulkan.sh` (capabilities) and `memory_test_vulkan.sh` (band
 | CPU read from mapped host memory | ~260 MiB/s |
 
 Notes: bandwidth figures are best-of-5 and vary between runs. This is an APU, so both heaps are system RAM; a discrete GPU with its own VRAM will report different numbers. The one clear shared-memory penalty is CPU access: reading mapped host-visible memory is uncached and ~250× slower than GPU copy. BAR0 is 256 MiB while IP discovery reads 16 GiB of UMA frame buffer as VRAM, which is the known iGPU BAR0 limitation described above.
+
+### HIP vs Vulkan (256 MiB, quick run)
+
+Both `memory_test_hip.sh` and `memory_test_vulkan.sh` on the same 780M. HIP is the reference.
+
+| Metric (256 MiB, quick run) | HIP (ROCm) — reference | Vulkan (RADV) | Vulkan vs HIP |
+|---|---|---|---|
+| Device copy (read+write) | 60.9 GiB/s | 66.9 GiB/s | 1.10× |
+| Device read | 49.8 GiB/s | not measurable | n/a |
+| Device write | 70.2 GiB/s | not measurable | n/a |
+| Device fill (pure write) | 69.5 GiB/s | 75.4 GiB/s | 1.08× |
+| Shared host copy | 49.8 GiB/s | 64.5 GiB/s | 1.30× |
+| Shared host read | 38.5 GiB/s | not measurable | n/a |
+| Shared host write | 67.0 GiB/s | not measurable | n/a |
+| CPU read, mapped memory | 6.0 GiB/s | 0.26 GiB/s | 0.04× |
+| CPU write, mapped memory | 55.9 GiB/s | 41.5 GiB/s | 0.74× |
+| Largest single allocation | 8.0 GiB (probe cap) | 4.0 GiB (driver cap) | n/a (cap-limited) |
+| Compute units | 6 (rocminfo: 12) | not exposed | n/a |
+| Theoretical peak | 83.4 GiB/s | not reported | n/a |
+
+`Vulkan vs HIP` = Vulkan throughput ÷ HIP throughput (> 1 means Vulkan faster). Why Vulkan is sometimes faster: the two APIs use different engines and memory types.
+- Vulkan's copy/fill use the GPU transfer/blit engine, while the HIP probe runs compute kernels; a blit is not limited by shader occupancy.
+- The HIP read kernel is latency/occupancy bound on a small iGPU (read ~50 GiB/s vs write ~70 GiB/s), so it trails a DMA copy on the same memory.
+- The "shared" heaps are not identical: Vulkan host-visible memory and HIP pinned `hipHostMalloc` memory have different mappings/caching - Vulkan leads shared copy, HIP leads CPU read (pinned memory is CPU-cacheable, Vulkan's mapping is uncached).
+- RADV caps a single allocation at 4 GiB (`maxMemoryAllocationSize`); HIP has no such cap.
+Single quick run; figures are best-of-N but still noisy.
 
 ## iGPU limitations and remediation
 
