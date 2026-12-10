@@ -1,8 +1,28 @@
 # Hardware test scripts (hwtest)
 
-Scripts to install and test GPU compute stacks on Ubuntu. Tested on Ubuntu 24.04 "noble" with an AMD iGPU/APU (Radeon 780M / Phoenix3 / RDNA3 class) and on WSL2 (Ubuntu 22.04) with an NVIDIA RTX 3060 (CUDA and Vulkan through Mesa Dozen).
+Scripts to install and test GPU compute stacks on Ubuntu, plus a comparison
+tool that runs the vendor-appropriate testers and records the results.
+
+Tested on:
+
+- **Ubuntu 24.04 "noble"** with an AMD iGPU/APU (Radeon 780M / Phoenix3 / RDNA3 class).
+- **WSL2 (Ubuntu 22.04)** with an NVIDIA RTX 3060 (CUDA, and Vulkan through Mesa Dozen).
 
 All scripts are AI-generated and provided "as is" - review them before running with `sudo`.
+
+## Contents
+
+- [Layout](#layout)
+- [Quick start](#quick-start)
+  - [AMD iGPU](#amd-igpu)
+  - [WSL2 + NVIDIA](#wsl2--nvidia)
+- [Comparing results with `test_compare.py`](#comparing-results-with-test_comparepy)
+- [Native Linux vs WSL2](#native-linux-vs-wsl2)
+- [Measured results](#measured-results)
+  - [Radeon 780M (Ubuntu 24.04)](#radeon-780m-ubuntu-2404)
+  - [RTX 3060 (WSL2)](#rtx-3060-wsl2)
+- [AMD iGPU limitations and remediation](#amd-igpu-limitations-and-remediation)
+- [Caveats](#caveats)
 
 ## Layout
 
@@ -10,10 +30,12 @@ All scripts are AI-generated and provided "as is" - review them before running w
 |---|---|
 | `rocm/` | ROCm/HIP: installer, health check, HIP memory tests, bandwidth helper (see `rocm/README.md`) |
 | `vulkan/` | Vulkan: capability check, memory tests and a WSL2 Dozen (dzn) setup helper (see `vulkan/README.md`) |
-| `cuda/` | NVIDIA CUDA: installer, health check, memory tests and GEMM compute sweep (see `cuda/README.md`) |
+| `cuda/` | NVIDIA CUDA: installer, health check, memory tests, VRAM oversubscription probe and GEMM compute sweep (see `cuda/README.md`) |
 | `test_compare.py` | Detects the GPU vendor, runs the matching memory/compute testers and records results in `memory-results.csv` / `compute-results.csv` |
 
-## Quick start (AMD iGPU)
+## Quick start
+
+### AMD iGPU
 
 ```bash
 cd rocm
@@ -23,7 +45,7 @@ bash ./check_rocm_install.sh
 cd ../vulkan && bash ./check_vulkan.sh
 ```
 
-## Quick start (WSL2 + NVIDIA)
+### WSL2 + NVIDIA
 
 ```bash
 cd vulkan && bash ./setup_dozen.sh        # user-local Vulkan driver, no sudo
@@ -31,9 +53,17 @@ cd ../cuda && bash ./check_cuda_install.sh
 cd .. && python3 ./test_compare.py --mode bandwidth --quick
 ```
 
-## Comparing results over many configurations
+## Comparing results with `test_compare.py`
 
-`test_compare.py` detects the GPU vendor first (`nvidia-smi`, `rocminfo`, sysfs and `lspci`) and only runs the matching API: CUDA on NVIDIA, HIP/ROCm on AMD, plus Vulkan when a hardware Vulkan ICD is present (including a user-local Mesa Dozen install from `vulkan/setup_dozen.sh` on WSL2). It parses the testers' tables and appends CSV rows tagged with the graphics chip (name, gfx/sm target, compute units), dedicated/shared GPU memory, CPU model and RAM, environment (`linux` or `wsl`), kernel, hostname and a label - so BIOS/UMA sweeps or different machines can be compared. With no options it runs everything in quick mode:
+`test_compare.py` detects the GPU vendor first (`nvidia-smi`, `rocminfo`, sysfs and `lspci`) and runs only the matching API:
+
+- CUDA on NVIDIA
+- HIP/ROCm on AMD
+- Vulkan when a hardware Vulkan ICD is present, including a user-local Mesa Dozen install from `vulkan/setup_dozen.sh` on WSL2
+
+It parses the testers' tables and appends CSV rows tagged with the machine and GPU: hostname, environment (`linux`/`wsl`), kernel, CPU and RAM, GPU name, gfx/sm target, compute units, dedicated/shared GPU memory, and a label. That makes BIOS/UMA sweeps or different machines comparable.
+
+With no options it runs everything in quick mode:
 
 ```bash
 python3 ./test_compare.py                                  # all tests, quick
@@ -42,18 +72,34 @@ python3 ./test_compare.py --mode bandwidth --quick          # Vulkan/CUDA/HIP me
 python3 ./test_compare.py --mode compute   --quick          # vector vs matrix GEMM sweep
 ```
 
-Options: `--mode all|bandwidth|compute` (default `all`), `--quick` (default) / `--full`, `--vendor auto|amd|nvidia`, `--label`, `--memory-csv PATH`, `--compute-csv PATH`, `--iters N`, `--timeout SEC`, plus `--skip-vulkan`/`--skip-hip` (bandwidth) and `--skip-rocm`/`--skip-cuda` (compute; `--skip-cuda` also skips the CUDA bandwidth tester). Without `--label` the bandwidth mode uses the memory configuration as the label. Results accumulate in `memory-results.csv` / `compute-results.csv`; an existing file with a different schema is backed up first.
+Options:
 
-## Environment: Linux vs WSL
+- `--mode all|bandwidth|compute` (default `all`)
+- `--quick` (default) / `--full`
+- `--vendor auto|amd|nvidia`
+- `--label`, `--memory-csv PATH`, `--compute-csv PATH`
+- `--iters N`, `--timeout SEC`
+- `--skip-vulkan`, `--skip-hip` (bandwidth)
+- `--skip-rocm`, `--skip-cuda` (compute; `--skip-cuda` also skips the CUDA bandwidth tester)
 
-The scripts run under native Linux and WSL2 (Ubuntu on Windows). The comparison script records which one it detected (`linux` or `wsl`) per row, since GPU memory figures and driver behavior differ:
+Without `--label`, bandwidth mode uses the memory configuration as the label. Results accumulate in `memory-results.csv` / `compute-results.csv`; an existing file with a different schema is backed up first.
 
-- Native Linux: `/sys/class/drm`, `/dev/kfd`, `/dev/dri` are provided by the real kernel driver.
-- WSL2: the GPU is passed through `/dev/dxg` (with `/dev/dri` via `d3d12` Mesa); some sysfs/ROCm details may be missing or differ. NVIDIA Vulkan needs Mesa's Dozen driver, which Ubuntu does not ship - `vulkan/setup_dozen.sh` installs it without root (see `vulkan/README.md`).
+## Native Linux vs WSL2
 
-Detection is `WSL_DISTRO_NAME` or `microsoft` in the kernel release; override the stored value by editing the CSV only if you know the detection is wrong.
+The scripts run under native Linux and WSL2 (Ubuntu on Windows). The comparison script records which one it detected per row, because GPU memory figures and driver behavior differ:
 
-## Cross-API comparison (Radeon 780M, 256 MiB, quick run)
+- **Native Linux:** `/sys/class/drm`, `/dev/kfd` and `/dev/dri` are provided by the real kernel driver.
+- **WSL2:** the GPU is passed through `/dev/dxg` (with `/dev/dri` via `d3d12` Mesa); some sysfs/ROCm details may be missing or differ. NVIDIA Vulkan needs Mesa's Dozen driver, which Ubuntu does not ship - `vulkan/setup_dozen.sh` installs it without root (see `vulkan/README.md`).
+
+Detection is `WSL_DISTRO_NAME` or `microsoft` in the kernel release. Override the stored value by editing the CSV only if you know the detection is wrong.
+
+## Measured results
+
+Figures below are from quick runs unless noted, and vary run to run. Raw rows live in `memory-results.csv` and `compute-results.csv`.
+
+### Radeon 780M (Ubuntu 24.04)
+
+#### Memory: Vulkan vs HIP (256 MiB)
 
 HIP is the reference; `Vulkan vs HIP` = Vulkan throughput / HIP throughput (> 1 means Vulkan faster).
 
@@ -81,7 +127,25 @@ Why Vulkan is sometimes faster: the two APIs use different engines and memory ty
 
 Single quick run; figures are best-of-N but still noisy.
 
-## Cross-API comparison (RTX 3060, WSL2, 256 MiB, quick run)
+#### Compute: vector vs matrix (rocBLAS)
+
+`rocm/test_vector_vs_matrix.sh` sweeps GEMM shapes (`N` for NxNxN, or `MxNxK`) and compares the vector fp32 VALU path with the matrix fp16/bf16/int8 WMMA path via rocBLAS. RDNA3 has no MFMA/systolic array (that is CDNA), so WMMA is the closest matrix path. Example run on the 780M (TFLOPS; int8 is TOPS):
+
+| N | fp32 | fp16 | bf16 | int8 | fp16/fp32 | int8/fp32 |
+|---|---|---|---|---|---|---|
+| 256 | 0.19 | 0.32 | 0.26 | 0.64 | +67% | +239% |
+| 512 | 0.25 | 0.60 | 0.43 | 2.22 | +139% | +790% |
+| 1024 | 0.33 | 1.07 | 0.90 | 5.95 | +221% | +1678% |
+| 2048 | 0.84 | 1.84 | 1.34 | 11.69 | +118% | +1284% |
+| 4096 | 0.75 | 1.66 | 1.26 | 10.53 | +121% | +1303% |
+
+Thin, fat and very large shapes behave similarly, e.g. `4096x128x4096`: fp16 +225%, int8 +1204% over fp32; `8192x8192x8192`: fp16 +121%, int8 +1223%. Small shapes are launch/occupancy bound; large ones approach memory-bandwidth limits. Figures vary run to run.
+
+`cuda/test_vector_vs_matrix.sh` is the CUDA counterpart: it uses cuBLAS on the same shapes and compares the fp32 FMA path with the fp16/bf16/int8 tensor-core path.
+
+### RTX 3060 (WSL2)
+
+#### Memory: CUDA vs Vulkan (256 MiB)
 
 NVIDIA Vulkan on WSL2 runs through Mesa Dozen (`vulkan/setup_dozen.sh`), which translates Vulkan to Direct3D 12. CUDA uses the native WSL driver stub. Values are from one `test_compare.py --mode bandwidth --quick` run.
 
@@ -97,19 +161,31 @@ CUDA and Vulkan agree closely on copy bandwidth (Vulkan within ~15%), and both a
 
 Dozen is explicitly non-conformant ("testing use only"), so treat the Vulkan row as indicative. See `vulkan/README.md` for setup and caveats.
 
-## Compute: vector vs matrix (Radeon 780M)
+#### Dedicated VRAM vs shared memory
 
-`rocm/test_vector_vs_matrix.sh` sweeps GEMM shapes (`N` for NxNxN, or `MxNxK`) and compares the vector fp32 VALU path with the matrix fp16/bf16/int8 WMMA path via rocBLAS. `cuda/test_vector_vs_matrix.sh` is the CUDA counterpart: it uses cuBLAS on the same shapes and compares fp32 FMA with the fp16/bf16/int8 tensor-core path. RDNA3 has no MFMA/systolic array (that is CDNA), so WMMA is the closest matrix path. Example run on the 780M (TFLOPS; int8 is TOPS):
+`cuda/memory_oversubscribe_test.sh` measures what happens when allocations exceed the 12 GiB of dedicated VRAM. It keeps `cudaMalloc` chunks alive past the dedicated limit and writes each with `cudaMemset`, then re-writes them to detect paging. It deliberately overcommits GPU memory, so run it on an idle machine (default cap 20 GiB; `--max-mb`, `--chunk-mb`, `--iters`).
 
-| N | fp32 | fp16 | bf16 | int8 | fp16/fp32 | int8/fp32 |
-|---|---|---|---|---|---|---|
-| 256 | 0.19 | 0.32 | 0.26 | 0.64 | +67% | +239% |
-| 512 | 0.25 | 0.60 | 0.43 | 2.22 | +139% | +790% |
-| 1024 | 0.33 | 1.07 | 0.90 | 5.95 | +221% | +1678% |
-| 2048 | 0.84 | 1.84 | 1.34 | 11.69 | +118% | +1284% |
-| 4096 | 0.75 | 1.66 | 1.26 | 10.53 | +121% | +1303% |
+Result with 1 GiB chunks:
 
-Thin, fat and very large shapes behave similarly, e.g. `4096x128x4096`: fp16 +225%, int8 +1204% over fp32; `8192x8192x8192`: fp16 +121%, int8 +1223%. Small shapes are launch/occupancy bound, large ones approach memory-bandwidth limits; figures vary run to run. Use `python3 ./test_compare.py --mode compute` to record them in `compute-results.csv` across configurations; it picks rocBLAS on AMD and cuBLAS on NVIDIA automatically.
+| Range | Write bandwidth | Backing memory |
+|---|---:|---|
+| Chunks 1-11 (up to 11 GiB) | ~318 GiB/s | dedicated VRAM |
+| Chunk 12 (11-12 GiB) | ~38 GiB/s | transition |
+| Chunks 13-20 (12-20 GiB) | ~11.5 GiB/s | Windows shared GPU memory |
+
+`cudaMalloc` reached **20 GiB on a 12 GiB card** - 8 GiB above the dedicated total - and `cudaMemGetInfo` reported 0 bytes free past that point. A second write pass gave the same per-chunk numbers, so the early chunks were not being paged out; the excess allocations were backed by shared memory from the start. Writes to that pool run at roughly 1/27th of dedicated-memory speed.
+
+The full dedicated/shared sweep at 256 MiB shows the same split without oversubscription:
+
+| Metric | Dedicated VRAM | Shared host RAM | Change |
+|---|---:|---:|---:|
+| CUDA copy | 290.7 GiB/s | 15.1 GiB/s | -94% |
+| CUDA read | 290.8 GiB/s | 10.0 GiB/s | -95% |
+| CUDA write | 282.6 GiB/s | 11.9 GiB/s | -95% |
+
+This is the Windows/WDDM shared GPU memory pool, not Linux HMM/UVM: WSL2 does not load the Linux `nvidia` module (no `/dev/nvidia*`, no `/sys/module/nvidia`), and the probe uses plain `cudaMalloc`, not `cudaMallocManaged`. Native Linux UVM/HMM oversubscription would behave differently and is not covered here.
+
+#### Compute: vector vs matrix (cuBLAS)
 
 CUDA counterpart on the RTX 3060 (WSL2, CUDA 11.5, quick run; TFLOPS, int8 TOPS):
 
@@ -120,7 +196,9 @@ CUDA counterpart on the RTX 3060 (WSL2, CUDA 11.5, quick run; TFLOPS, int8 TOPS)
 
 The 256 shape is launch-bound and shows no tensor-core gain; at 1024 the fp16/bf16/int8 paths roughly double fp32 throughput.
 
-## iGPU limitations and remediation
+Use `python3 ./test_compare.py --mode compute` to record these in `compute-results.csv`; it picks rocBLAS on AMD and cuBLAS on NVIDIA automatically.
+
+## AMD iGPU limitations and remediation
 
 On AMD APU/iGPU systems (e.g. Radeon 780M / gfx1103) the GPU is integrated into the CPU package. Shared memory (GTT) is not slower than dedicated memory for GPU work - both are the same system RAM; the real penalty is CPU access.
 
@@ -138,4 +216,5 @@ On AMD APU/iGPU systems (e.g. Radeon 780M / gfx1103) the GPU is integrated into 
 
 - These are helper scripts, not an official AMD/NVIDIA installer flow beyond what they automate. Review before running on production systems.
 - The CUDA scripts have been exercised under WSL2 on an NVIDIA RTX 3060 (distro CUDA 11.5 toolkit); the WSL-specific driver handling is covered in `cuda/README.md`.
+- The VRAM oversubscription probe measures the Windows shared GPU memory pool (WDDM) on WSL2, not Linux HMM/UVM; it uses plain `cudaMalloc`, and native Linux oversubscription behavior is not covered.
 - On WSL2, Vulkan through Mesa Dozen (`vulkan/setup_dozen.sh`) is non-conformant ("testing use only"); compare its rows with CUDA/HIP as indicative rather than as driver quality. Details in `vulkan/README.md`.

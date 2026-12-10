@@ -25,6 +25,9 @@ All scripts are AI-generated and provided "as is".
 - `test_vector_vs_matrix.sh` - Compute sweep (CUDA counterpart of `../rocm/test_vector_vs_matrix.sh`): runs cuBLAS `cublasGemmEx` for each GEMM shape in fp32 (vector/FMA), fp16, bf16 and int8 (tensor cores) and prints TFLOPS/TOPS plus the matrix-path speedup.
   - `--quick` uses the shapes `256 1024` and fewer iterations.
   - Env: `GEMM_SIZES` (each `N` or `MxNxK`), `GEMM_ITERS`, `NVCC`, `NVCC_FLAGS`.
+- `memory_oversubscribe_test.sh` - Probe whether `cudaMalloc` can exceed dedicated VRAM by spilling into the Windows shared GPU memory pool on WSL2. Allocates chunks (kept alive), writes each with `cudaMemset`, reports per-chunk bandwidth and `cudaMemGetInfo`, then re-writes every chunk to detect paging. Deliberately overcommits GPU memory; default cap 20 GiB.
+  - Options: `--max-mb N`, `--chunk-mb N`, `--iters N`.
+  - Env: `OVS_MAX_MB`, `OVS_CHUNK_MB`, `OVS_ITERS`, `NVCC`, `NVCC_FLAGS`.
 
 ## Usage
 
@@ -50,6 +53,7 @@ bash ./memory_test_cuda.sh
 bash ./memory_test_cuda.sh --quick         # fast single-size run
 bash ./test_vector_vs_matrix.sh
 bash ./test_vector_vs_matrix.sh --quick    # fast GEMM sweep
+bash ./memory_oversubscribe_test.sh        # VRAM vs shared-memory spillover
 ```
 
 Use `python3 ../test_compare.py` to run the vendor-appropriate testers and append both sets of results to the CSVs.
@@ -60,3 +64,4 @@ Use `python3 ../test_compare.py` to run the vendor-appropriate testers and appen
 - Resizable BAR applies to BAR1 (the VRAM aperture) on NVIDIA GPUs; the check reports BAR0 (registers) and BAR1 sizes plus `resource1_resize` if the GPU/BIOS exposes resizing.
 - Under WSL2 the NVIDIA driver is provided by Windows (`nvidia-smi` from `/usr/lib/wsl/lib`); the Linux `nvidia` module and `/dev/nvidia*` nodes are absent, and the GPU is passed through `/dev/dxg`. `check_cuda_install.sh` detects this instead of reporting a missing driver.
 - Under WSL2, cuBLAS depends on the unversioned `libcuda.so`, which otherwise resolves to the native Linux driver in `/lib/x86_64-linux-gnu` (which cannot see the GPU). `test_vector_vs_matrix.sh` puts `/usr/lib/wsl/lib` first at run time so cuBLAS reaches the WSL driver stub.
+- `memory_oversubscribe_test.sh` exercises the CUDA API via the WSL stack (`/dev/dxg` -> Windows WDDM), not Linux HMM/UVM: WSL2 does not load the Linux `nvidia` module, so shared-memory spillover is managed by the Windows display driver. It uses plain `cudaMalloc`, not `cudaMallocManaged`, so no unified-memory/HMM path is involved.
