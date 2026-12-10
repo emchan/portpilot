@@ -50,7 +50,7 @@ bash ./memory_test_hip.sh
 bash ./memory_test_hip.sh --quick   # fast single-size run
 ```
 
-For the interactive HIP vs Vulkan sweep across configurations, see `../test_bandwidth_compare.py`.
+For the interactive HIP vs Vulkan sweep across configurations, see `../test_compare.py --mode bandwidth`.
 
 ### 4) Vector vs matrix compute test
 

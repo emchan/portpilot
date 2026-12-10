@@ -11,8 +11,7 @@ All scripts are AI-generated and provided "as is" - review them before running w
 | `rocm/` | ROCm/HIP: installer, health check, HIP memory tests, bandwidth helper (see `rocm/README.md`) |
 | `vulkan/` | Vulkan: capability check and memory tests (see `vulkan/README.md`) |
 | `cuda/` | NVIDIA CUDA: installer, health check, CUDA memory tests (see `cuda/README.md`) |
-| `test_bandwidth_compare.py` | Runs the Vulkan and HIP testers, records results in `memory-results.csv` |
-| `test_compute_compare.py` | Runs the compute testers (ROCm/HIP, CUDA when present), records vector vs matrix results in `compute-results.csv` |
+| `test_compare.py` | Runs the memory or compute testers and records results in `memory-results.csv` / `compute-results.csv` |
 
 ## Quick start (AMD iGPU)
 
@@ -24,28 +23,18 @@ bash ./check_rocm_install.sh
 cd ../vulkan && bash ./check_vulkan.sh
 ```
 
-## Comparing Vulkan and HIP over many configurations
+## Comparing results over many configurations
 
-`test_bandwidth_compare.py` runs both memory testers, parses their tables and appends one CSV row per API and buffer size, tagged with the graphics chip, dedicated/shared GPU memory, CPU model and RAM, environment (`linux` or `wsl`), kernel, hostname and a label. This makes it easy to sweep BIOS/UMA settings or compare machines:
-
-```bash
-python3 ./test_bandwidth_compare.py --quick --label uma=8G
-python3 ./test_bandwidth_compare.py --quick --label uma=16G
-python3 ./test_bandwidth_compare.py --full  --label uma=16G
-```
-
-Options: `--quick` (default) / `--full`, `--label`, `--csv PATH`, `--skip-vulkan`, `--skip-hip`, `--iters N`, `--timeout SEC`. Without `--label` the memory configuration is used as the label. Results accumulate in `memory-results.csv`; an existing file with a different schema is backed up first.
-
-## Comparing compute (vector vs matrix) results
-
-`test_compute_compare.py` runs the compute testers (`rocm/test_vector_vs_matrix.sh`, and `cuda/test_vector_vs_matrix.sh` when it exists), parses their TFLOPS/TOPS table and appends one CSV row per API and GEMM shape to `compute-results.csv`, tagged with GPU name, gfx target, compute units, CPU, RAM, environment, kernel, hostname and label:
+`test_compare.py` runs the testers, parses their tables and appends CSV rows tagged with the graphics chip (name, gfx target, compute units), dedicated/shared GPU memory, CPU model and RAM, environment (`linux` or `wsl`), kernel, hostname and a label - so BIOS/UMA sweeps or different machines can be compared. With no options it runs everything in quick mode:
 
 ```bash
-python3 ./test_compute_compare.py --quick --label uma=8G
-python3 ./test_compute_compare.py --full  --label uma=16G
+python3 ./test_compare.py                                  # all tests, quick
+python3 ./test_compare.py --quick --label uma=8G
+python3 ./test_compare.py --mode bandwidth --quick          # Vulkan + HIP memory tests
+python3 ./test_compare.py --mode compute   --quick          # vector vs matrix GEMM sweep
 ```
 
-Options: `--quick` (default) / `--full`, `--label`, `--csv PATH`, `--skip-rocm`, `--skip-cuda`, `--iters N`, `--timeout SEC`. Rows include fp32/fp16/bf16 TFLOPS, int8 TOPS and the matrix-path percentages per shape, so WMMA gains can be tracked across machines and memory configurations.
+Options: `--mode all|bandwidth|compute` (default `all`), `--quick` (default) / `--full`, `--label`, `--memory-csv PATH`, `--compute-csv PATH`, `--iters N`, `--timeout SEC`, plus `--skip-vulkan`/`--skip-hip` (bandwidth) and `--skip-rocm`/`--skip-cuda` (compute). Without `--label` the bandwidth mode uses the memory configuration as the label. Results accumulate in `memory-results.csv` / `compute-results.csv`; an existing file with a different schema is backed up first.
 
 ## Environment: Linux vs WSL
 
