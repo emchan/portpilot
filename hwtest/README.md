@@ -10,8 +10,8 @@ All scripts are AI-generated and provided "as is" - review them before running w
 |---|---|
 | `rocm/` | ROCm/HIP: installer, health check, HIP memory tests, bandwidth helper (see `rocm/README.md`) |
 | `vulkan/` | Vulkan: capability check and memory tests (see `vulkan/README.md`) |
-| `cuda/` | NVIDIA CUDA: installer, health check, CUDA memory tests (see `cuda/README.md`) |
-| `test_compare.py` | Runs the memory or compute testers and records results in `memory-results.csv` / `compute-results.csv` |
+| `cuda/` | NVIDIA CUDA: installer, health check, memory tests and GEMM compute sweep (see `cuda/README.md`) |
+| `test_compare.py` | Detects the GPU vendor, runs the matching memory/compute testers and records results in `memory-results.csv` / `compute-results.csv` |
 
 ## Quick start (AMD iGPU)
 
@@ -25,7 +25,7 @@ cd ../vulkan && bash ./check_vulkan.sh
 
 ## Comparing results over many configurations
 
-`test_compare.py` runs the testers, parses their tables and appends CSV rows tagged with the graphics chip (name, gfx target, compute units), dedicated/shared GPU memory, CPU model and RAM, environment (`linux` or `wsl`), kernel, hostname and a label - so BIOS/UMA sweeps or different machines can be compared. With no options it runs everything in quick mode:
+`test_compare.py` detects the GPU vendor first (`nvidia-smi`, `rocminfo`, sysfs and `lspci`) and only runs the matching API: CUDA on NVIDIA, HIP/ROCm on AMD, plus Vulkan when a hardware Vulkan ICD is present. It parses the testers' tables and appends CSV rows tagged with the graphics chip (name, gfx/sm target, compute units), dedicated/shared GPU memory, CPU model and RAM, environment (`linux` or `wsl`), kernel, hostname and a label - so BIOS/UMA sweeps or different machines can be compared. With no options it runs everything in quick mode:
 
 ```bash
 python3 ./test_compare.py                                  # all tests, quick
@@ -34,7 +34,7 @@ python3 ./test_compare.py --mode bandwidth --quick          # Vulkan + HIP memor
 python3 ./test_compare.py --mode compute   --quick          # vector vs matrix GEMM sweep
 ```
 
-Options: `--mode all|bandwidth|compute` (default `all`), `--quick` (default) / `--full`, `--label`, `--memory-csv PATH`, `--compute-csv PATH`, `--iters N`, `--timeout SEC`, plus `--skip-vulkan`/`--skip-hip` (bandwidth) and `--skip-rocm`/`--skip-cuda` (compute). Without `--label` the bandwidth mode uses the memory configuration as the label. Results accumulate in `memory-results.csv` / `compute-results.csv`; an existing file with a different schema is backed up first.
+Options: `--mode all|bandwidth|compute` (default `all`), `--quick` (default) / `--full`, `--vendor auto|amd|nvidia`, `--label`, `--memory-csv PATH`, `--compute-csv PATH`, `--iters N`, `--timeout SEC`, plus `--skip-vulkan`/`--skip-hip` (bandwidth) and `--skip-rocm`/`--skip-cuda` (compute; `--skip-cuda` also skips the CUDA bandwidth tester). Without `--label` the bandwidth mode uses the memory configuration as the label. Results accumulate in `memory-results.csv` / `compute-results.csv`; an existing file with a different schema is backed up first.
 
 ## Environment: Linux vs WSL
 
@@ -75,7 +75,7 @@ Single quick run; figures are best-of-N but still noisy.
 
 ## Compute: vector vs matrix (Radeon 780M)
 
-`rocm/test_vector_vs_matrix.sh` sweeps GEMM shapes (`N` for NxNxN, or `MxNxK`) and compares the vector fp32 VALU path with the matrix fp16/bf16/int8 WMMA path via rocBLAS. RDNA3 has no MFMA/systolic array (that is CDNA), so WMMA is the closest matrix path. Example run on the 780M (TFLOPS; int8 is TOPS):
+`rocm/test_vector_vs_matrix.sh` sweeps GEMM shapes (`N` for NxNxN, or `MxNxK`) and compares the vector fp32 VALU path with the matrix fp16/bf16/int8 WMMA path via rocBLAS. `cuda/test_vector_vs_matrix.sh` is the CUDA counterpart: it uses cuBLAS on the same shapes and compares fp32 FMA with the fp16/bf16/int8 tensor-core path. RDNA3 has no MFMA/systolic array (that is CDNA), so WMMA is the closest matrix path. Example run on the 780M (TFLOPS; int8 is TOPS):
 
 | N | fp32 | fp16 | bf16 | int8 | fp16/fp32 | int8/fp32 |
 |---|---|---|---|---|---|---|
@@ -85,7 +85,7 @@ Single quick run; figures are best-of-N but still noisy.
 | 2048 | 0.84 | 1.84 | 1.34 | 11.69 | +118% | +1284% |
 | 4096 | 0.75 | 1.66 | 1.26 | 10.53 | +121% | +1303% |
 
-Thin, fat and very large shapes behave similarly, e.g. `4096x128x4096`: fp16 +225%, int8 +1204% over fp32; `8192x8192x8192`: fp16 +121%, int8 +1223%. Small shapes are launch/occupancy bound, large ones approach memory-bandwidth limits; figures vary run to run. Use `python3 ./test_compare.py --mode compute` to record them in `compute-results.csv` across configurations.
+Thin, fat and very large shapes behave similarly, e.g. `4096x128x4096`: fp16 +225%, int8 +1204% over fp32; `8192x8192x8192`: fp16 +121%, int8 +1223%. Small shapes are launch/occupancy bound, large ones approach memory-bandwidth limits; figures vary run to run. Use `python3 ./test_compare.py --mode compute` to record them in `compute-results.csv` across configurations; it picks rocBLAS on AMD and cuBLAS on NVIDIA automatically.
 
 ## iGPU limitations and remediation
 
@@ -104,4 +104,4 @@ On AMD APU/iGPU systems (e.g. Radeon 780M / gfx1103) the GPU is integrated into 
 ## Caveats
 
 - These are helper scripts, not an official AMD/NVIDIA installer flow beyond what they automate. Review before running on production systems.
-- The CUDA scripts have only been syntax-checked here (no NVIDIA GPU or nvcc in this environment).
+- The CUDA scripts have been exercised under WSL2 on an NVIDIA RTX 3060 (distro CUDA 11.5 toolkit); the WSL-specific driver handling is covered in `cuda/README.md`.

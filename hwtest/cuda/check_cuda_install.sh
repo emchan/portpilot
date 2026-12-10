@@ -20,6 +20,11 @@ fail() { printf '    [FAIL] %s\n' "$*" >&2; }
 
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
 
+is_wsl() {
+  [[ -n "${WSL_DISTRO_NAME:-}" ]] && return 0
+  grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null
+}
+
 FAILS=0
 WARNS=0
 FAIL_MESSAGES=()
@@ -80,10 +85,25 @@ check_os() {
 
 check_paths() {
   log "CUDA paths"
-  if [[ -d /usr/local/cuda ]]; then
-    ok "/usr/local/cuda exists -> $(readlink -f /usr/local/cuda 2>/dev/null || echo '?')"
+  # The NVIDIA runfile/apt repo installs under /usr/local/cuda; the distro
+  # packages (nvidia-cuda-toolkit on Ubuntu/Debian) install into /usr instead.
+  local toolkit="" d
+  for d in "${CUDA_HOME:-}" /usr/local/cuda /opt/cuda /usr; do
+    [[ -n "$d" ]] || continue
+    if [[ -e "$d/include/cuda_runtime.h" ]]; then
+      toolkit="$d"
+      break
+    fi
+  done
+  if [[ -n "$toolkit" ]]; then
+    if [[ "$toolkit" == "/usr" ]]; then
+      ok "CUDA toolkit at /usr (distro package: /usr/include/cuda_runtime.h)"
+    else
+      ok "$toolkit exists -> $(readlink -f "$toolkit" 2>/dev/null || echo '?')"
+    fi
   else
-    record_fail "/usr/local/cuda not found" "Install the CUDA toolkit: sudo bash ./install_cuda.sh (or apt install cuda-toolkit)"
+    record_fail "CUDA toolkit not found (no cuda_runtime.h under /usr/local/cuda, /opt/cuda or /usr)" \
+      "Install the CUDA toolkit: sudo bash ./install_cuda.sh (or apt install nvidia-cuda-toolkit)"
   fi
 
   if [[ -n "${CUDA_HOME:-}" ]]; then
@@ -154,6 +174,25 @@ check_cuda_version() {
 
 check_kernel_driver() {
   log "Kernel driver"
+  if is_wsl; then
+    # WSL2 does not load the Linux nvidia module or create /dev/nvidia*; the
+    # GPU is passed through /dev/dxg and the Windows driver stub.
+    if [[ -e /dev/dxg ]]; then
+      ok "/dev/dxg present (WSL2 GPU passthrough)"
+    else
+      warn "/dev/dxg missing (GPU passthrough not available)"
+      mark_warn
+    fi
+    if [[ -e /usr/lib/wsl/lib/libcuda.so.1 ]]; then
+      ok "WSL CUDA driver stub present (/usr/lib/wsl/lib/libcuda.so.1)"
+    else
+      warn "WSL CUDA driver stub not found (/usr/lib/wsl/lib/libcuda.so.1)"
+      mark_warn
+    fi
+    info "Under WSL2 the nvidia kernel module and /dev/nvidia* nodes are not used."
+    return 0
+  fi
+
   if [[ -d /sys/module/nvidia ]]; then
     ok "nvidia kernel module is loaded"
   else
@@ -238,6 +277,10 @@ run_nvidia_smi() {
 
 check_bar() {
   log "NVIDIA GPU BAR sizing (read-only)"
+  if is_wsl; then
+    info "PCI BAR sizing is managed by the Windows host under WSL2; skipping."
+    return 0
+  fi
   local base="/sys/bus/pci/devices"
   local d found=0
   for d in "$base"/*; do

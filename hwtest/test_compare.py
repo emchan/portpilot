@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Compare GPU memory-bandwidth and compute results across APIs and machines.
 
-Subcommands:
-  bandwidth : run the Vulkan and HIP memory testers  -> memory-results.csv
-  compute   : run the vector-vs-matrix GEMM testers   -> compute-results.csv
+The GPU vendor is detected first (nvidia-smi/rocminfo/sysfs/lspci) and only the
+matching testers are run:
+  bandwidth : CUDA and/or HIP memory testers, plus Vulkan when a hardware ICD
+              is available                                  -> memory-results.csv
+  compute   : the vector-vs-matrix GEMM testers (cuBLAS/rocBLAS)
+                                                            -> compute-results.csv
   all       : run both
 
 Every row is tagged with the machine (CPU, RAM, hostname, kernel), the GPU
-(name, gfx target), the environment (linux or wsl), a timestamp and an
+(name, gfx/sm target), the environment (linux or wsl), a timestamp and an
 optional label, so sweeps across BIOS/UMA configurations or machines can be
 compared.
 
@@ -15,6 +18,7 @@ Examples:
     ./test_compare.py bandwidth --quick --label uma=8G
     ./test_compare.py compute   --quick --label uma=8G
     ./test_compare.py all       --quick --label uma=8G
+    ./test_compare.py all       --quick --vendor nvidia
 """
 
 import argparse
@@ -22,6 +26,7 @@ import csv
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -103,8 +108,12 @@ SIZE_UNITS = {
     "TiB": 1024 ** 4,
 }
 VALUE_RE = re.compile(r"(\d+(?:\.\d+)?)\s+(B|KiB|MiB|GiB|TiB)")
-BW_DEVICE_RE = re.compile(r"\((gfx[0-9a-z]+),")
-COMPUTE_DEVICE_RE = re.compile(r"^device:\s+(.+?)\s+\((gfx[0-9a-z]+)\),\s+(\d+)\s+CUs")
+# HIP reports gfx1103, CUDA reports sm_86; accept either in the device lines.
+BW_DEVICE_RE = re.compile(r"\((gfx[0-9a-z]+|sm_[0-9]+)[,)]")
+COMPUTE_DEVICE_RE = re.compile(
+    r"^device:\s+(.+?)\s+\((gfx[0-9a-z]+|sm_[0-9]+)\),\s+(\d+)\s+CUs"
+)
+COMPUTE_CAP_RE = re.compile(r"compute capability (\d+)\.(\d+)")
 SHAPE_ROW_RE = re.compile(
     r"^\s+(\d+)x(\d+)x(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$"
 )
@@ -151,6 +160,102 @@ def detect_cpu_mem_gib():
         return round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / GIB, 1)
     except (ValueError, OSError):
         return ""
+
+
+def _run_quiet(cmd, timeout=10):
+    """Run a probe command, returning CompletedProcess or None on any error."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def detect_vendors():
+    """Best-effort set of GPU vendors ('amd', 'nvidia') visible to this host.
+
+    Running this before the testers means only the API that matches the
+    installed hardware is called (CUDA on NVIDIA, HIP on AMD). nvidia-smi and
+    rocminfo are authoritative when they list a GPU; sysfs/device nodes and
+    lspci are fallbacks.
+    """
+    vendors = set()
+
+    if os.path.exists("/proc/driver/nvidia/version") or os.path.exists("/dev/nvidiactl"):
+        vendors.add("nvidia")
+    if shutil.which("nvidia-smi"):
+        proc = _run_quiet(["nvidia-smi", "-L"])
+        if proc is not None and proc.returncode == 0 and re.search(r"^GPU \d+:", proc.stdout, re.M):
+            vendors.add("nvidia")
+
+    if os.path.exists("/dev/kfd") or os.path.isdir("/sys/module/amdgpu"):
+        vendors.add("amd")
+    if "amd" not in vendors and shutil.which("rocminfo"):
+        proc = _run_quiet(["rocminfo"], timeout=20)
+        # rocminfo exits non-zero and prints "ROCk module is NOT loaded" when
+        # the amdgpu stack is absent, even though the tool itself is installed.
+        if (proc is not None and proc.returncode == 0
+                and "ROCk module is NOT loaded" not in proc.stdout
+                and re.search(r"\bgfx[0-9a-z]+", proc.stdout)):
+            vendors.add("amd")
+
+    if not vendors and shutil.which("lspci"):
+        proc = _run_quiet(["lspci"], timeout=10)
+        for line in (proc.stdout if proc else "").lower().splitlines():
+            if not re.search(r"vga compatible|3d controller|display controller", line):
+                continue
+            if "nvidia" in line:
+                vendors.add("nvidia")
+            if "advanced micro devices" in line or "amd/ati" in line:
+                vendors.add("amd")
+    return vendors
+
+
+def selected_vendors(args):
+    if args.vendor != "auto":
+        return {args.vendor}
+    # No signal at all: keep the old behaviour and let the testers decide.
+    return detect_vendors() or {"amd", "nvidia"}
+
+
+VULKAN_ICD_DIRS = (
+    "/usr/share/vulkan/icd.d",
+    "/usr/local/share/vulkan/icd.d",
+    "/etc/vulkan/icd.d",
+    os.path.expanduser("~/.local/share/vulkan/icd.d"),
+)
+VULKAN_SOFTWARE_ICDS = ("lvp", "virtio")
+# ICD filename hints per GPU vendor. dzn/d3d12 is Mesa's Direct3D 12 driver,
+# which is how Windows/WSL2 can expose an NVIDIA or AMD GPU.
+VULKAN_ICD_VENDOR_HINTS = {
+    "nvidia": ("nvidia", "dzn", "d3d12"),
+    "amd": ("radeon", "amd", "gfx"),
+}
+
+
+def vulkan_tester_available(vendors):
+    """True when the Vulkan tester can build and reach a GPU of this vendor."""
+    if not os.path.exists("/usr/include/vulkan/vulkan.h"):
+        return False
+    icds = []
+    for directory in VULKAN_ICD_DIRS:
+        try:
+            icds += [name for name in os.listdir(directory) if name.endswith(".json")]
+        except OSError:
+            pass
+    # llvmpipe/virtio are software rasterizers, not a GPU measurement.
+    hardware = [
+        name for name in icds
+        if not any(tag in name.lower() for tag in VULKAN_SOFTWARE_ICDS)
+    ]
+    if not hardware:
+        return False
+    if not vendors:
+        return True
+    return any(
+        any(hint in name.lower() for hint in VULKAN_ICD_VENDOR_HINTS.get(vendor, ()))
+        for vendor in vendors
+        for name in hardware
+    )
 
 
 def base_metadata(label, quick):
@@ -224,6 +329,8 @@ def parse_gpu_name(text, api):
         name = line[len("device: "):]
         if api == "vulkan":
             name = re.split(r"\s+\(Vulkan ", name)[0]
+        elif api == "cuda":
+            name = re.split(r"\s+\((?:compute capability|sm_)", name)[0]
         else:
             name = re.split(r"\s+\(gfx", name)[0]
         return name.strip()
@@ -272,6 +379,13 @@ def parse_memory_info(text):
         "probe_limit_dedicated_gib": "",
         "probe_limit_shared_gib": "",
     }
+    # CUDA reports total VRAM as "device memory: <free> / <total>".
+    m = re.search(
+        r"device memory:\s+[^\n]*?/\s*(\d+(?:\.\d+)?)\s+(B|KiB|MiB|GiB|TiB)\s+total",
+        text,
+    )
+    if m:
+        info["dedicated_mem_gib"] = round(to_gib(*m.groups()), 3)
     section = None
     for line in text.splitlines():
         if "dedicated VRAM (" in line:
@@ -312,11 +426,22 @@ def run_bandwidth(args, quick, csv_path):
         env["VK_BW_ITERS"] = str(args.iters)
         env["HIP_BW_ITERS"] = str(args.iters)
 
+    vendors = selected_vendors(args)
     testers = []
     if not args.skip_vulkan:
-        testers.append(("vulkan", SCRIPT_DIR / "vulkan" / "memory_test_vulkan.sh"))
-    if not args.skip_hip:
+        if vulkan_tester_available(vendors):
+            testers.append(("vulkan", SCRIPT_DIR / "vulkan" / "memory_test_vulkan.sh"))
+        else:
+            print("info: Vulkan tester skipped (dev headers or hardware ICD not available)",
+                  file=sys.stderr)
+    if "amd" in vendors and not args.skip_hip:
         testers.append(("hip", SCRIPT_DIR / "rocm" / "memory_test_hip.sh"))
+    if "nvidia" in vendors and not args.skip_cuda:
+        testers.append(("cuda", SCRIPT_DIR / "cuda" / "memory_test_cuda.sh"))
+    if not testers:
+        print(f"error: no bandwidth tester matches the detected hardware "
+              f"({', '.join(sorted(vendors)) or 'unknown'})", file=sys.stderr)
+        return 1
 
     runs = {}
     for api, path in testers:
@@ -340,11 +465,16 @@ def run_bandwidth(args, quick, csv_path):
         gpu_name = gpu_name or parse_gpu_name(out, api)
         m = BW_DEVICE_RE.search(out)
         gfx_target = gfx_target or (m.group(1) if m else "")
+        if not gfx_target:
+            # CUDA bandwidth output names the compute capability (e.g. 8.6).
+            m = COMPUTE_CAP_RE.search(out)
+            if m:
+                gfx_target = f"sm_{m.group(1)}{m.group(2)}"
 
     # Heap sizes are machine-level: share whatever one API reported with the
     # rows of the other (HIP does not print the heap totals).
     gpu_mem = {"dedicated_mem_gib": "", "shared_mem_gib": ""}
-    for api in ("vulkan", "hip"):
+    for api in ("vulkan", "hip", "cuda"):
         info = parsed.get(api, {})
         for key in gpu_mem:
             if not gpu_mem[key] and info.get(key):
@@ -462,11 +592,16 @@ def run_compute(args, quick, csv_path):
     if args.iters:
         env["GEMM_ITERS"] = str(args.iters)
 
+    vendors = selected_vendors(args)
     testers = []
-    if not args.skip_rocm:
+    if "amd" in vendors and not args.skip_rocm:
         testers.append(("rocm-hip", SCRIPT_DIR / "rocm" / "test_vector_vs_matrix.sh"))
-    if not args.skip_cuda:
+    if "nvidia" in vendors and not args.skip_cuda:
         testers.append(("cuda", SCRIPT_DIR / "cuda" / "test_vector_vs_matrix.sh"))
+    if not testers:
+        print(f"error: no compute tester matches the detected hardware "
+              f"({', '.join(sorted(vendors)) or 'unknown'})", file=sys.stderr)
+        return 1
 
     runs = {}
     for api, path in testers:
@@ -540,10 +675,13 @@ def parse_args():
                         help="CSV for bandwidth results (default: memory-results.csv)")
     parser.add_argument("--compute-csv", default="compute-results.csv",
                         help="CSV for compute results (default: compute-results.csv)")
+    parser.add_argument("--vendor", choices=["auto", "amd", "nvidia"], default="auto",
+                        help="GPU vendor to test; default auto-detects and runs only the matching API")
     parser.add_argument("--skip-vulkan", action="store_true", help="bandwidth: skip the Vulkan tester")
     parser.add_argument("--skip-hip", action="store_true", help="bandwidth: skip the HIP tester")
     parser.add_argument("--skip-rocm", action="store_true", help="compute: skip the ROCm/HIP tester")
-    parser.add_argument("--skip-cuda", action="store_true", help="compute: skip the CUDA tester")
+    parser.add_argument("--skip-cuda", action="store_true",
+                        help="bandwidth/compute: skip the CUDA tester")
     parser.add_argument("--iters", type=int, default=None, help="iterations per measurement")
     parser.add_argument("--timeout", type=int, default=3600, help="timeout per tester in seconds")
     return parser.parse_args()
