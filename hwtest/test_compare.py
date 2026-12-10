@@ -222,7 +222,11 @@ VULKAN_ICD_DIRS = (
     "/usr/local/share/vulkan/icd.d",
     "/etc/vulkan/icd.d",
     os.path.expanduser("~/.local/share/vulkan/icd.d"),
+    # User-local Mesa Dozen install (vulkan/setup_dozen.sh).
+    os.path.expanduser("~/.local/share/mesa-dzn"),
 )
+DOZEN_MANIFEST = os.path.expanduser("~/.local/share/mesa-dzn/dzn_icd.json")
+WSL_LIB_DIR = "/usr/lib/wsl/lib"
 VULKAN_SOFTWARE_ICDS = ("lvp", "virtio")
 # ICD filename hints per GPU vendor. dzn/d3d12 is Mesa's Direct3D 12 driver,
 # which is how Windows/WSL2 can expose an NVIDIA or AMD GPU.
@@ -230,6 +234,15 @@ VULKAN_ICD_VENDOR_HINTS = {
     "nvidia": ("nvidia", "dzn", "d3d12"),
     "amd": ("radeon", "amd", "gfx"),
 }
+
+
+def selected_icd_manifest():
+    """First explicit ICD manifest from the environment, else the local Dozen one."""
+    for var in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES"):
+        for entry in os.environ.get(var, "").split(os.pathsep):
+            if entry and os.path.isfile(entry):
+                return entry
+    return DOZEN_MANIFEST if os.path.isfile(DOZEN_MANIFEST) else ""
 
 
 def vulkan_tester_available(vendors):
@@ -242,6 +255,10 @@ def vulkan_tester_available(vendors):
             icds += [name for name in os.listdir(directory) if name.endswith(".json")]
         except OSError:
             pass
+    for var in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES"):
+        for entry in os.environ.get(var, "").split(os.pathsep):
+            if entry and os.path.isfile(entry):
+                icds.append(os.path.basename(entry))
     # llvmpipe/virtio are software rasterizers, not a GPU measurement.
     hardware = [
         name for name in icds
@@ -256,6 +273,28 @@ def vulkan_tester_available(vendors):
         for vendor in vendors
         for name in hardware
     )
+
+
+def vulkan_runtime_env(vendors):
+    """Env overrides needed to reach the GPU through a Dozen ICD.
+
+    Dozen dlopens the WSL D3D12 libraries from /usr/lib/wsl/lib, so that
+    directory has to be on LD_LIBRARY_PATH even when the tester is started
+    without sourcing vulkan/setup_dozen.sh's env file.
+    """
+    manifest = selected_icd_manifest()
+    if not manifest or "dzn" not in os.path.basename(manifest).lower():
+        return {}
+    env = {"VK_DRIVER_FILES": manifest, "VK_ICD_FILENAMES": manifest}
+    if "MESA_D3D12_DEFAULT_ADAPTER_NAME" not in os.environ:
+        if "nvidia" in vendors:
+            env["MESA_D3D12_DEFAULT_ADAPTER_NAME"] = "NVIDIA"
+        elif "amd" in vendors:
+            env["MESA_D3D12_DEFAULT_ADAPTER_NAME"] = "AMD"
+    current = os.environ.get("LD_LIBRARY_PATH", "")
+    if os.path.isdir(WSL_LIB_DIR) and WSL_LIB_DIR not in current.split(os.pathsep):
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (WSL_LIB_DIR, current)))
+    return env
 
 
 def base_metadata(label, quick):
@@ -421,12 +460,13 @@ def parse_host_access(text):
 
 
 def run_bandwidth(args, quick, csv_path):
+    vendors = selected_vendors(args)
     env = os.environ.copy()
+    env.update(vulkan_runtime_env(vendors))
     if args.iters:
         env["VK_BW_ITERS"] = str(args.iters)
         env["HIP_BW_ITERS"] = str(args.iters)
 
-    vendors = selected_vendors(args)
     testers = []
     if not args.skip_vulkan:
         if vulkan_tester_available(vendors):
