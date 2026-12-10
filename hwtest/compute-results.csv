@@ -1,0 +1,5 @@
+timestamp,label,hostname,environment,kernel,cpu,cpu_mem_gib,gpu_name,gfx_target,compute_units,api,quick,shape,m,n,k,fp32_tflops,fp16_tflops,bf16_tflops,int8_tops,fp16_vs_fp32_pct,bf16_vs_fp32_pct,int8_vs_fp32_pct,returncode,error
+2026-12-09T18:56:29-05:00,,beelink,linux,7.0.0-44-generic,AMD Ryzen 7 260 w/ Radeon 780M Graphics,46.8,AMD Radeon 780M Graphics,gfx1103,6,rocm-hip,1,256x256x256,256,256,256,0.19,0.35,0.27,0.6,81.0,40.0,210.0,0,
+2026-12-09T18:56:29-05:00,,beelink,linux,7.0.0-44-generic,AMD Ryzen 7 260 w/ Radeon 780M Graphics,46.8,AMD Radeon 780M Graphics,gfx1103,6,rocm-hip,1,1024x1024x1024,1024,1024,1024,0.26,0.79,0.64,5.15,201.0,144.0,1858.0,0,
+2026-12-09T19:36:02-05:00,,beelink,linux,7.0.0-44-generic,AMD Ryzen 7 260 w/ Radeon 780M Graphics,46.8,AMD Radeon 780M Graphics,gfx1103,6,rocm-hip,1,256x256x256,256,256,256,0.19,0.32,0.27,0.59,72.0,46.0,217.0,0,
+2026-12-09T19:36:02-05:00,,beelink,linux,7.0.0-44-generic,AMD Ryzen 7 260 w/ Radeon 780M Graphics,46.8,AMD Radeon 780M Graphics,gfx1103,6,rocm-hip,1,1024x1024x1024,1024,1024,1024,0.26,0.79,0.66,5.04,202.0,151.0,1814.0,0,

@@ -73,6 +73,20 @@ Why Vulkan is sometimes faster: the two APIs use different engines and memory ty
 
 Single quick run; figures are best-of-N but still noisy.
 
+## Compute: vector vs matrix (Radeon 780M)
+
+`rocm/test_vector_vs_matrix.sh` sweeps GEMM shapes (`N` for NxNxN, or `MxNxK`) and compares the vector fp32 VALU path with the matrix fp16/bf16/int8 WMMA path via rocBLAS. RDNA3 has no MFMA/systolic array (that is CDNA), so WMMA is the closest matrix path. Example run on the 780M (TFLOPS; int8 is TOPS):
+
+| N | fp32 | fp16 | bf16 | int8 | fp16/fp32 | int8/fp32 |
+|---|---|---|---|---|---|---|
+| 256 | 0.19 | 0.32 | 0.26 | 0.64 | +67% | +239% |
+| 512 | 0.25 | 0.60 | 0.43 | 2.22 | +139% | +790% |
+| 1024 | 0.33 | 1.07 | 0.90 | 5.95 | +221% | +1678% |
+| 2048 | 0.84 | 1.84 | 1.34 | 11.69 | +118% | +1284% |
+| 4096 | 0.75 | 1.66 | 1.26 | 10.53 | +121% | +1303% |
+
+Thin, fat and very large shapes behave similarly, e.g. `4096x128x4096`: fp16 +225%, int8 +1204% over fp32; `8192x8192x8192`: fp16 +121%, int8 +1223%. Small shapes are launch/occupancy bound, large ones approach memory-bandwidth limits; figures vary run to run. Use `python3 ./test_compare.py --mode compute` to record them in `compute-results.csv` across configurations.
+
 ## iGPU limitations and remediation
 
 On AMD APU/iGPU systems (e.g. Radeon 780M / gfx1103) the GPU is integrated into the CPU package. Shared memory (GTT) is not slower than dedicated memory for GPU work - both are the same system RAM; the real penalty is CPU access.
