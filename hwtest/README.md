@@ -203,6 +203,29 @@ The 256 shape is launch-bound and shows no tensor-core gain; at 1024 the fp16/bf
 
 Use `python3 ./test_compare.py --mode compute` to record these in `compute-results.csv`; it picks rocBLAS on AMD and cuBLAS on NVIDIA automatically.
 
+### RTX 3060 + UHD 630 (native Linux, this host)
+
+Both GPUs live in one machine (RTX 3060 discrete + Intel UHD Graphics 630 integrated), so the same CPU and RAM are behind every row. Percentages are the fraction of the fastest result in each row.
+
+| Test | Metric | RTX 3060 (CUDA) | RTX 3060 (Vulkan) | UHD 630 (Vulkan) |
+|---|---|---|---|---|
+| Bandwidth, 256 MiB | device copy | 308.7 GiB/s (100%) | 278.7 (90%) | 16.9 (5%) |
+| | device fill | 317.2 (100%) | 245.6 (77%) | 8.5 (3%) |
+| | shared/host copy | 16.8 (99%) | 16.5 (98%) | 16.9 (100%) |
+| | CPU read, mapped | 12.1 (98%) | - | 12.4 (100%) |
+| | CPU write, mapped | 27.6 (100%) | - | 27.7 (100%) |
+| Compute, 1024 GEMM | fp32 | 7.76 TFLOPS | - | - |
+| | fp16 / bf16 / int8 | 18.82 / 18.88 / 18.62 | - | - |
+| Ping-pong | h2d best | prefetch 10.20 (99%), managed 5.6-6.8 | 10.28 (100%) | 8.40 (82%) |
+| | d2h best | prefetch 4.75 (45%), managed 3.27 (31%) | 10.53 (100%) | 8.35 (79%) |
+| Capacity | GPU memory | 12 GiB dedicated + 23.4 shared | | 23.4 GiB shared |
+
+- For VRAM-resident work the RTX 3060 is ~18x the iGPU (309 vs 17 GiB/s); the iGPU has no dedicated memory, its "device" heap is DDR4.
+- Shared/host memory is identical across both GPUs (~16-17 GiB/s GPU copy, ~12/28 GiB/s CPU read/write): same RAM, same PCIe.
+- Tensor cores give the RTX 3060 ~2.4x over fp32 at 1024 (fp16/bf16/int8 ~18.8 vs 7.8). The GEMM sweep has no Vulkan path, so the iGPU has no compute row.
+- Migration: Vulkan copies are the ceiling; UVM prefetch matches h2d but caps at ~45% for d2h, and fault-driven managed memory is slowest. The iGPU is ~80% of the RTX's best both ways and symmetric, with no PCIe hop.
+- Copy throughput is flat from 64 MiB to 1 GiB on both GPUs. Ping-pong rows are medians of 3 full sweeps; details and per-size tables are in `pingpongtest/README.md`.
+
 ## AMD iGPU limitations and remediation
 
 On AMD APU/iGPU systems (e.g. Radeon 780M / gfx1103) the GPU is integrated into the CPU package. Shared memory (GTT) is not slower than dedicated memory for GPU work - both are the same system RAM; the real penalty is CPU access.

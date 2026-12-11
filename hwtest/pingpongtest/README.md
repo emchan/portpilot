@@ -62,39 +62,41 @@ the fastest median h2d / d2h in each table.
 
 | API | mechanism | size | h2d GiB/s | h2d frac | d2h GiB/s | d2h frac |
 |---|---|---|---|---|---|---|
-| Vulkan | copy | 64 MiB | 10.03 [3.2-10.1] | 100% | 11.44 [3.8-11.7] | 100% |
-| Vulkan | copy | 256 MiB | 9.91 [3.3-10.0] | 99% | 11.26 [3.8-11.4] | 98% |
-| Vulkan | copy | 1 GiB | 9.67 [3.2-9.7] | 96% | 11.33 [3.9-11.4] | 99% |
-| CUDA | prefetch | 64 MiB | 9.95 [8.4-10.0] | 99% | 4.62 [4.5-4.7] | 40% |
-| CUDA | prefetch | 256 MiB | 9.84 [9.4-10.0] | 98% | 4.42 [4.4-4.6] | 39% |
-| CUDA | prefetch | 1 GiB | 9.63 [9.3-9.7] | 96% | 4.39 [4.2-4.4] | 38% |
-| CUDA | managed | 64 MiB | 4.91 [2.6-5.2] | 49% | 3.22 [3.1-3.3] | 28% |
-| CUDA | managed | 256 MiB | 5.96 [2.9-6.0] | 59% | 3.15 [3.1-3.2] | 28% |
-| CUDA | managed | 1 GiB | 5.94 [3.1-6.0] | 59% | 3.13 [3.1-3.1] | 27% |
+| Vulkan | copy | 64 MiB | 10.28 [10.2-10.3] | 100% | 10.53 [10.1-10.8] | 100% |
+| Vulkan | copy | 256 MiB | 10.09 [10.0-10.2] | 98% | 9.98 [9.8-12.0] | 95% |
+| Vulkan | copy | 1 GiB | 10.24 [10.2-10.3] | 100% | 9.77 [9.7-9.9] | 93% |
+| CUDA | prefetch | 64 MiB | 10.20 [10.2-10.3] | 99% | 4.75 [4.7-4.8] | 45% |
+| CUDA | prefetch | 256 MiB | 10.13 [9.7-10.1] | 99% | 4.59 [4.4-4.6] | 44% |
+| CUDA | prefetch | 1 GiB | 9.97 [9.8-10.0] | 97% | 4.60 [4.5-4.6] | 44% |
+| CUDA | managed | 64 MiB | 5.60 [5.2-5.7] | 54% | 3.27 [3.2-3.3] | 31% |
+| CUDA | managed | 256 MiB | 6.49 [6.4-6.6] | 63% | 3.25 [3.2-3.3] | 31% |
+| CUDA | managed | 1 GiB | 6.83 [6.7-6.8] | 66% | 3.22 [3.1-3.2] | 31% |
 
 ### UHD 630
 
 | API | mechanism | size | h2d GiB/s | h2d frac | d2h GiB/s | d2h frac |
 |---|---|---|---|---|---|---|
-| Vulkan | copy | 64 MiB | 8.17 [8.1-8.3] | 97% | 8.30 [8.2-8.3] | 100% |
-| Vulkan | copy | 256 MiB | 8.42 [8.4-8.4] | 100% | 7.97 [7.9-8.1] | 96% |
-| Vulkan | copy | 1 GiB | 8.33 [8.3-8.4] | 99% | 8.33 [8.2-8.4] | 100% |
+| Vulkan | copy | 64 MiB | 7.94 [7.9-8.2] | 95% | 8.33 [8.3-8.3] | 100% |
+| Vulkan | copy | 256 MiB | 8.40 [8.4-8.4] | 100% | 7.99 [8.0-8.1] | 96% |
+| Vulkan | copy | 1 GiB | 8.34 [8.3-8.4] | 99% | 8.35 [8.3-8.4] | 100% |
 
 ### Findings
 
-- **No size dependence.** Throughput is flat from 64 MiB to 1 GiB, so the cost
-  is per byte (transfer limited), not per launch or per page-table setup.
-- **Prefetch is stable and reaches the copy ceiling on h2d**: ~9.6-10.0 GiB/s,
-  matching Vulkan buffer copies. Its d2h stays at ~4.4 GiB/s (~40% of Vulkan),
+- **No size dependence for the copy paths.** Vulkan and prefetch throughput is
+  flat from 64 MiB to 1 GiB, so the cost is per byte (transfer limited), not
+  per launch or per page-table setup.
+- **Prefetch is stable and reaches the copy ceiling on h2d**: ~10.0-10.2 GiB/s,
+  matching Vulkan buffer copies. Its d2h stays at ~4.6 GiB/s (~45% of Vulkan),
   which points at UVM's eviction-to-CPU path, not the PCIe link, as the limiter.
-- **Fault-driven managed migration is unstable on h2d** (2.6-6.0 GiB/s across
-  runs) and consistently slow on d2h (~3.1-3.2 GiB/s, ~28%). The prefetch
-  advantage is a constant multiple at every size, not a warm-up amortization.
-- **Integrated GPU is flat and symmetric** at ~8.2-8.4 GiB/s in both
+- **Fault-driven managed migration** is slow and the least reproducible path:
+  h2d 5.6-6.8 GiB/s in this sweep (rising with size) but 2.6-6.0 across
+  sessions, while d2h is steady at ~3.2 GiB/s (~31%). Prefetch beats it by a
+  constant multiple at every size, not just by warm-up amortization.
+- **Integrated GPU is flat and symmetric** at ~8.0-8.4 GiB/s in both
   directions with under 3% spread, as expected when both heaps are DDR4.
-- One Vulkan run was uniformly ~3x slower (3.2/3.8 GiB/s); standalone reruns
-  were stable at ~10.2 GiB/s, so it was a transient clock/link/contention
-  state, not a size effect.
+- A transient ~3x slowdown can hit any single Vulkan run (observed once);
+  standalone reruns were stable, so it is a clock/link/contention state, not
+  a size effect.
 - The CUDA rows include page-fault/migration overhead for managed memory
   (prefetch uses the copy engines, faults do not); the Vulkan rows are plain
-  buffer copies. Numbers vary run to run, most of all on the fault path.
+  buffer copies. Numbers vary between sessions, most of all on the fault path.
