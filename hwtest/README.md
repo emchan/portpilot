@@ -267,6 +267,20 @@ Both GPUs live in one machine (RTX 3060 discrete + Intel UHD Graphics 630 integr
 - Migration: Vulkan copies are the ceiling; UVM prefetch matches h2d but caps at ~45% for d2h, and fault-driven managed memory is slowest. The iGPU is ~80% of the RTX's best both ways and symmetric, with no PCIe hop.
 - Copy throughput is flat from 64 MiB to 1 GiB on both GPUs. Ping-pong rows are medians of 3 full sweeps; details and per-size tables are in `pingpongtest/README.md`.
 
+#### PCIe BAR sizing (this host)
+
+Read from `/sys/bus/pci/devices/*/resource`:
+
+| Device | BAR | Size | Address space |
+|---|---|---|---|
+| RTX 3060 (`01:00.0`) | BAR0 (MMIO) | 16 MiB | below 4G |
+| | BAR1 (VRAM aperture) | 256 MiB | above 4G |
+| | BAR3 | 32 MiB | above 4G |
+| UHD 630 (`00:02.0`) | BAR0 (MMIO) | 16 MiB | above 4G |
+| | BAR2 (aperture) | 256 MiB | above 4G |
+
+Above-4G decoding is enabled. The RTX 3060 exposes Resizable BAR (`resource1_resize` bitmap `0x7fc0`: supported sizes 64 MiB to 16 GiB), but BAR1 is at the 256 MiB default - a full-VRAM aperture requires enabling Resizable BAR in the BIOS and rebooting. On a single-GPU Linux compute host the practical benefit is small; large BARs mainly help games, GPU peer-to-peer, GPUDirect RDMA/storage and GPU passthrough. The UHD 630 exposes no resizable-BAR capability, and its aperture is system RAM anyway.
+
 ### Cross-GPU comparison
 
 Quick runs at 256 MiB, CUDA on NVIDIA and HIP on AMD. Percentages are the fraction of the fastest result in each row. The Radeon 780M is an APU with shared DDR5; the two NVIDIA GPUs are discrete. The 780M row ran native Linux, both NVIDIA rows under WSL2, so environments are not controlled.
