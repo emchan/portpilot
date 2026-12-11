@@ -62,6 +62,24 @@ if [[ -n "${HIP_FLAGS:-}" ]]; then
   hip_flags=(${HIP_FLAGS})
 fi
 
+# Locate the HIP headers and add their include dir if hipcc does not find them.
+hip_include=""
+for d in /opt/rocm/include /opt/rocm/*/include /usr/local/include /usr/include; do
+  if [[ -e "$d/hip/hip_runtime.h" ]]; then
+    hip_include="$d"
+    break
+  fi
+done
+# Last resort: headers unpacked outside /opt/rocm (e.g. extracted from packages).
+[[ -z "$hip_include" && -e /tmp/hipdev/opt/rocm/core-10.2/include/hip/hip_runtime.h ]] && hip_include=/tmp/hipdev/opt/rocm/core-10.2/include
+[[ -n "$hip_include" ]] && hip_flags+=("-I${hip_include}")
+if [[ -z "$hip_include" ]]; then
+  warn "HIP headers not found (hip/hip_runtime.h)."
+  warn "  Install the HIP development packages (e.g. amdrocm-runtime-dev rocm-dev),"
+  warn "  or set HIP_FLAGS=-I<dir containing hip/hip_runtime.h>."
+  exit 1
+fi
+
 src="$(mktemp "${TMPDIR:-/tmp}/pphip.XXXXXX.cpp")"
 bin="${src%.cpp}"
 err="${src}.err"

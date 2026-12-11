@@ -1,0 +1,8 @@
+timestamp,label,hostname,environment,kernel,cpu,cpu_mem_gib,gpu_name,gfx_target,api,quick,mechanism,size,size_bytes,h2d_gib_s,d2h_gib_s,h2d_ms,d2h_ms,returncode,error
+2026-12-11T15:23:42-05:00,,beelink,linux,7.0.0-44-generic,AMD Ryzen 7 260 w/ Radeon 780M Graphics,46.8,AMD Radeon 780M Graphics (RADV PHOENIX),,vulkan,1,copy,256.0 MiB,268435456,33.3,33.24,7.51,7.52,0,
+2026-12-11T15:23:42-05:00,,beelink,linux,7.0.0-44-generic,AMD Ryzen 7 260 w/ Radeon 780M Graphics,46.8,AMD Radeon 780M Graphics (RADV PHOENIX),,hip,1,,,,,,,,1,/tmp/pphip.ljPprH.cpp:1:10: fatal error: 'hip/hip_runtime.h' file not found
+2026-12-11T15:24:25-05:00,,beelink,linux,7.0.0-44-generic,AMD Ryzen 7 260 w/ Radeon 780M Graphics,46.8,,,hip,1,,,,,,,,1,/tmp/pphip.0ydVHw.cpp:1:10: fatal error: 'hip/hip_runtime.h' file not found
+2026-12-11T15:24:56-05:00,,beelink,linux,7.0.0-44-generic,AMD Ryzen 7 260 w/ Radeon 780M Graphics,46.8,AMD Radeon 780M Graphics,gfx1103,hip,1,managed,256.0 MiB,268435456,30.66,28.24,8.15,8.85,0,
+2026-12-11T15:24:56-05:00,,beelink,linux,7.0.0-44-generic,AMD Ryzen 7 260 w/ Radeon 780M Graphics,46.8,AMD Radeon 780M Graphics,gfx1103,hip,1,prefetch,256.0 MiB,268435456,30.57,27.27,8.18,9.17,0,
+2026-12-11T15:29:19-05:00,,beelink,linux,7.0.0-44-generic,AMD Ryzen 7 260 w/ Radeon 780M Graphics,46.8,AMD Radeon 780M Graphics,gfx1103,hip,1,managed,256.0 MiB,268435456,30.5,27.32,8.2,9.15,0,
+2026-12-11T15:29:19-05:00,,beelink,linux,7.0.0-44-generic,AMD Ryzen 7 260 w/ Radeon 780M Graphics,46.8,AMD Radeon 780M Graphics,gfx1103,hip,1,prefetch,256.0 MiB,268435456,29.77,26.77,8.4,9.34,0,
