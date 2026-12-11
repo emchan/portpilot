@@ -7,6 +7,7 @@ Tested on:
 
 - **Ubuntu 24.04 "noble"** with an AMD iGPU/APU (Radeon 780M / Phoenix3 / RDNA3 class).
 - **WSL2 (Ubuntu 22.04)** with an NVIDIA RTX 3060 (CUDA, and Vulkan through Mesa Dozen).
+- **WSL2** with an NVIDIA GTX 1080 Max-Q (CUDA; no Vulkan ICD installed).
 
 All scripts are AI-generated and provided "as is" - review them before running with `sudo`.
 
@@ -21,6 +22,8 @@ All scripts are AI-generated and provided "as is" - review them before running w
 - [Measured results](#measured-results)
   - [Radeon 780M (Ubuntu 24.04)](#radeon-780m-ubuntu-2404)
   - [RTX 3060 (WSL2)](#rtx-3060-wsl2)
+  - [GTX 1080 Max-Q (WSL2)](#gtx-1080-max-q-wsl2)
+  - [Cross-GPU comparison](#cross-gpu-comparison)
 - [AMD iGPU limitations and remediation](#amd-igpu-limitations-and-remediation)
 - [Caveats](#caveats)
 
@@ -100,7 +103,7 @@ Detection is `WSL_DISTRO_NAME` or `microsoft` in the kernel release. Override th
 
 ## Measured results
 
-Figures below are from quick runs unless noted, and vary run to run. Raw rows live in `memory-results.csv` and `compute-results.csv`.
+Figures below are from quick runs unless noted, and vary run to run. Raw rows live in `memory-results.csv`, `pingpong-results.csv` and `compute-results.csv`.
 
 ### Radeon 780M (Ubuntu 24.04)
 
@@ -203,7 +206,45 @@ The 256 shape is launch-bound and shows no tensor-core gain; at 1024 the fp16/bf
 
 Use `python3 ./test_compare.py --mode compute` to record these in `compute-results.csv`; it picks rocBLAS on AMD and cuBLAS on NVIDIA automatically.
 
-### RTX 3060 + UHD 630 (native Linux, this host)
+### GTX 1080 Max-Q (WSL2)
+
+ASUS ROG laptop: Intel Core i7-8750H, 13.7 GiB RAM, NVIDIA GTX 1080 Max-Q (Pascal, sm_61, 20 SMs, 8 GiB GDDR5X), WSL2. No Vulkan ICD is installed, so only the CUDA testers ran.
+
+#### Memory: CUDA (256 MiB)
+
+| Metric | CUDA |
+|---|---:|
+| Device copy (read+write) | 203.4 GiB/s |
+| Device read | 193.2 GiB/s |
+| Device write | 193.7 GiB/s |
+| Device fill (pure write) | 193.6 GiB/s |
+| Shared host copy | 9.3 GiB/s |
+| Shared host read | 9.6 GiB/s |
+| Shared host write | 7.4 GiB/s |
+| CPU read, mapped memory | 6.8 GiB/s |
+| CPU write, mapped memory | 10.6 GiB/s |
+| Dedicated GPU memory | 8.0 GiB |
+
+The four device metrics land within ~5% of each other (193-203 GiB/s), so the probe is bandwidth-bound rather than engine-bound on this card. Staging through host-visible memory costs ~20x (9.3 vs 203 GiB/s), the same WDDM shared-memory penalty seen on the RTX 3060 under WSL2.
+
+#### Ping-pong: managed memory (256 MiB)
+
+| Mechanism | h2d | d2h |
+|---|---:|---:|
+| managed | 4.63 GiB/s (54.1 ms) | 2.02 GiB/s (123.6 ms) |
+
+Fault-driven managed migration is slow and asymmetric here: d2h is ~2.3x slower than h2d.
+
+#### Compute: vector vs matrix (cuBLAS)
+
+| N | fp32 | fp16 | bf16 | int8 | fp16/fp32 | int8/fp32 |
+|---|---|---|---|---|---|---|
+| 256 | 0.18 | 0.17 | 0.22 | 0.22 | -5% | +24% |
+| 1024 | 3.86 | 4.22 | 2.6 | 7.8 | +9% | +102% |
+
+Pascal has no tensor cores, so fp16/bf16 gain little over fp32; the int8 gain at 1024 comes from the reduced-precision path, not matrix units.
+
+### RTX 3060 + UHD 630 (native Linux)
 
 Both GPUs live in one machine (RTX 3060 discrete + Intel UHD Graphics 630 integrated), so the same CPU and RAM are behind every row. Percentages are the fraction of the fastest result in each row.
 
@@ -225,6 +266,27 @@ Both GPUs live in one machine (RTX 3060 discrete + Intel UHD Graphics 630 integr
 - Tensor cores give the RTX 3060 ~2.4x over fp32 at 1024 (fp16/bf16/int8 ~18.8 vs 7.8). The GEMM sweep has no Vulkan path, so the iGPU has no compute row.
 - Migration: Vulkan copies are the ceiling; UVM prefetch matches h2d but caps at ~45% for d2h, and fault-driven managed memory is slowest. The iGPU is ~80% of the RTX's best both ways and symmetric, with no PCIe hop.
 - Copy throughput is flat from 64 MiB to 1 GiB on both GPUs. Ping-pong rows are medians of 3 full sweeps; details and per-size tables are in `pingpongtest/README.md`.
+
+### Cross-GPU comparison
+
+Quick runs at 256 MiB, CUDA on NVIDIA and HIP on AMD. Percentages are the fraction of the fastest result in each row. The Radeon 780M is an APU with shared DDR5; the two NVIDIA GPUs are discrete. The 780M row ran native Linux, both NVIDIA rows under WSL2, so environments are not controlled.
+
+| Metric | Radeon 780M (HIP) | GTX 1080 Max-Q (CUDA) | RTX 3060 (CUDA) |
+|---|---:|---:|---:|
+| Device copy | 62.8 GiB/s (22%) | 203.4 (71%) | 286.4 (100%) |
+| Device fill | 71.8 (25%) | 193.6 (67%) | 288.9 (100%) |
+| Shared/host copy | 50.5 (100%) | 9.3 (18%) | 13.2 (26%) |
+| CPU read, mapped | 6.9 (93%) | 6.8 (92%) | 7.4 (100%) |
+| CPU write, mapped | 57.8 (100%) | 10.6 (18%) | 17.3 (30%) |
+| Ping-pong managed h2d | 30.5 (100%) | 4.63 (15%) | 6.8 (22%) |
+| Ping-pong managed d2h | 27.3 (100%) | 2.02 (7%) | 3.27 (12%) |
+| Compute 1024³ fp32 | 0.33 (6%) | 3.86 (66%) | 5.86 (100%) |
+| Compute 1024³ fp16 | 1.07 (9%) | 4.22 (34%) | 12.53 (100%) |
+| Compute 1024³ int8 | 5.95 (49%) | 7.8 (65%) | 12.06 (100%) |
+
+- Discrete-GPU device bandwidth orders RTX 3060 > GTX 1080 Max-Q > 780M. The APU only leads where system RAM is the medium - shared copy, CPU-mapped writes and ping-pong - because it has no PCIe hop.
+- Tensor cores explain most of the compute spread: the RTX 3060's fp16 is ~3x the GTX 1080 Max-Q's, while fp32 is only ~1.5x faster.
+- Managed-memory migration is the WSL2 weak spot for both NVIDIA GPUs; the 780M moves data at 27-30 GiB/s in both directions.
 
 ## AMD iGPU limitations and remediation
 
