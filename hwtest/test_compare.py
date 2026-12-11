@@ -5,9 +5,11 @@ The GPU vendor is detected first (nvidia-smi/rocminfo/sysfs/lspci) and only the
 matching testers are run:
   bandwidth : CUDA and/or HIP memory testers, plus Vulkan when a hardware ICD
               is available                                  -> memory-results.csv
+  pingpong  : host<->device migration bounce (CUDA/HIP managed memory, Vulkan
+              staging copies, SYCL USM)                    -> pingpong-results.csv
   compute   : the vector-vs-matrix GEMM testers (cuBLAS/rocBLAS)
                                                             -> compute-results.csv
-  all       : run both
+  all       : run all of them
 
 Every row is tagged with the machine (CPU, RAM, hostname, kernel), the GPU
 (name, gfx/sm target), the environment (linux or wsl), a timestamp and an
@@ -16,6 +18,7 @@ compared.
 
 Examples:
     ./test_compare.py bandwidth --quick --label uma=8G
+    ./test_compare.py pingpong  --quick --label uma=8G
     ./test_compare.py compute   --quick --label uma=8G
     ./test_compare.py all       --quick --label uma=8G
     ./test_compare.py all       --quick --vendor nvidia
@@ -96,6 +99,29 @@ COMPUTE_CSV_FIELDS = [
     "error",
 ]
 
+PINGPONG_CSV_FIELDS = [
+    "timestamp",
+    "label",
+    "hostname",
+    "environment",
+    "kernel",
+    "cpu",
+    "cpu_mem_gib",
+    "gpu_name",
+    "gfx_target",
+    "api",
+    "quick",
+    "mechanism",
+    "size",
+    "size_bytes",
+    "h2d_gib_s",
+    "d2h_gib_s",
+    "h2d_ms",
+    "d2h_ms",
+    "returncode",
+    "error",
+]
+
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
@@ -116,6 +142,10 @@ COMPUTE_DEVICE_RE = re.compile(
 COMPUTE_CAP_RE = re.compile(r"compute capability (\d+)\.(\d+)")
 SHAPE_ROW_RE = re.compile(
     r"^\s+(\d+)x(\d+)x(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$"
+)
+# pingpong <mechanism> <size_bytes> <h2d_gib_s> <d2h_gib_s> <h2d_ms> <d2h_ms>
+PINGPONG_ROW_RE = re.compile(
+    r"^pingpong\s+(\S+)\s+(\d+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*$"
 )
 
 
@@ -171,7 +201,7 @@ def _run_quiet(cmd, timeout=10):
 
 
 def detect_vendors():
-    """Best-effort set of GPU vendors ('amd', 'nvidia') visible to this host.
+    """Best-effort set of GPU vendors ('amd', 'intel', 'nvidia') visible to this host.
 
     Running this before the testers means only the API that matches the
     installed hardware is called (CUDA on NVIDIA, HIP on AMD). nvidia-smi and
@@ -198,6 +228,10 @@ def detect_vendors():
                 and re.search(r"\bgfx[0-9a-z]+", proc.stdout)):
             vendors.add("amd")
 
+    # Intel GPUs are driven by i915 (older) or xe (newer) in the kernel.
+    if os.path.isdir("/sys/module/i915") or os.path.isdir("/sys/module/xe"):
+        vendors.add("intel")
+
     if not vendors and shutil.which("lspci"):
         proc = _run_quiet(["lspci"], timeout=10)
         for line in (proc.stdout if proc else "").lower().splitlines():
@@ -207,6 +241,8 @@ def detect_vendors():
                 vendors.add("nvidia")
             if "advanced micro devices" in line or "amd/ati" in line:
                 vendors.add("amd")
+            if "intel" in line:
+                vendors.add("intel")
     return vendors
 
 
@@ -233,6 +269,7 @@ VULKAN_SOFTWARE_ICDS = ("lvp", "virtio")
 VULKAN_ICD_VENDOR_HINTS = {
     "nvidia": ("nvidia", "dzn", "d3d12"),
     "amd": ("radeon", "amd", "gfx"),
+    "intel": ("intel", "anv"),
 }
 
 
@@ -295,6 +332,14 @@ def vulkan_runtime_env(vendors):
     if os.path.isdir(WSL_LIB_DIR) and WSL_LIB_DIR not in current.split(os.pathsep):
         env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (WSL_LIB_DIR, current)))
     return env
+
+
+def sycl_tester_available():
+    """True when a SYCL compiler is installed (or named via SYCL_COMPILER)."""
+    override = os.environ.get("SYCL_COMPILER", "")
+    if override:
+        return shutil.which(override) is not None
+    return any(shutil.which(name) for name in ("icpx", "dpcpp"))
 
 
 def base_metadata(label, quick):
@@ -572,6 +617,120 @@ def run_bandwidth(args, quick, csv_path):
 
 
 # ---------------------------------------------------------------------------
+# Ping-pong mode (host <-> device migration)
+# ---------------------------------------------------------------------------
+
+def to_size_label(size_bytes):
+    if size_bytes >= 1024 ** 3:
+        return f"{size_bytes / 1024 ** 3:.1f} GiB"
+    return f"{size_bytes / 1024 ** 2:.1f} MiB"
+
+
+def parse_pingpong_rows(text):
+    """Return one dict per `pingpong ...` row printed by the testers."""
+    rows = []
+    for line in text.splitlines():
+        m = PINGPONG_ROW_RE.match(line.strip())
+        if not m:
+            continue
+        size_bytes = int(m.group(2))
+        rows.append({
+            "mechanism": m.group(1),
+            "size_bytes": size_bytes,
+            "size": to_size_label(size_bytes),
+            "h2d_gib_s": float(m.group(3)),
+            "d2h_gib_s": float(m.group(4)),
+            "h2d_ms": float(m.group(5)),
+            "d2h_ms": float(m.group(6)),
+        })
+    return rows
+
+
+def run_pingpong(args, quick, csv_path):
+    vendors = selected_vendors(args)
+    env = os.environ.copy()
+    env.update(vulkan_runtime_env(vendors))
+    if args.iters:
+        env["PP_ITERS"] = str(args.iters)
+
+    testers = []
+    if not args.skip_vulkan and vulkan_tester_available(vendors):
+        testers.append(("vulkan", SCRIPT_DIR / "pingpongtest" / "pingpong_vulkan.sh"))
+    if "amd" in vendors and not args.skip_hip:
+        testers.append(("hip", SCRIPT_DIR / "pingpongtest" / "pingpong_hip.sh"))
+    if "nvidia" in vendors and not args.skip_cuda:
+        testers.append(("cuda", SCRIPT_DIR / "pingpongtest" / "pingpong_cuda.sh"))
+    if not args.skip_sycl and sycl_tester_available():
+        testers.append(("sycl", SCRIPT_DIR / "pingpongtest" / "pingpong_sycl.sh"))
+    if not testers:
+        print(f"error: no ping-pong tester matches the detected hardware "
+              f"({', '.join(sorted(vendors)) or 'unknown'})", file=sys.stderr)
+        return 1
+
+    runs = {}
+    for api, path in testers:
+        if not path.is_file():
+            print(f"warning: {path} not found; skipping {api}", file=sys.stderr)
+            continue
+        runs[api] = run_tester(path, quick, args.timeout, env)
+
+    if not runs:
+        print("error: no ping-pong tester was run", file=sys.stderr)
+        return 1
+
+    gpu_name = ""
+    gfx_target = ""
+    for api, (_rc, out) in runs.items():
+        gpu_name = gpu_name or parse_gpu_name(out, api)
+        if not gfx_target:
+            m = BW_DEVICE_RE.search(out)
+            gfx_target = m.group(1) if m else ""
+
+    base = {**base_metadata(args.label, quick), "gpu_name": gpu_name, "gfx_target": gfx_target}
+
+    records = []
+    for api, (rc, out) in runs.items():
+        rows = parse_pingpong_rows(out)
+        if rows:
+            for row in rows:
+                records.append({**base, **row, "api": api, "returncode": rc, "error": ""})
+        else:
+            records.append({**base, "api": api, "returncode": rc,
+                            "error": first_error(out, "no ping-pong rows parsed")})
+
+    csv_path = Path(csv_path)
+    fh, writer = open_csv(csv_path, PINGPONG_CSV_FIELDS)
+    with fh:
+        writer.writerows(records)
+
+    print()
+    print(f"Recorded {len(records)} ping-pong row(s) in {csv_path}")
+    print(f"  hostname:    {base['hostname']}")
+    print(f"  environment: {base['environment']} ({base['kernel']})")
+    print(f"  cpu:         {base['cpu']} ({base['cpu_mem_gib']} GiB RAM)")
+    print(f"  gpu:         {gpu_name or 'unknown'} {('(' + gfx_target + ')') if gfx_target else ''}".rstrip())
+    if base["label"]:
+        print(f"  label:       {base['label']}")
+    ok = [rec for rec in records if not rec.get("error")]
+    best_h2d = max((rec["h2d_gib_s"] for rec in ok), default=0)
+    best_d2h = max((rec["d2h_gib_s"] for rec in ok), default=0)
+
+    def frac(value, best):
+        return f" ({value / best:4.0%})" if best and value != "" else ""
+
+    for rec in records:
+        if rec.get("error"):
+            print(f"  [{rec['api']}] ERROR: {rec['error']}")
+        else:
+            h2d = rec.get("h2d_gib_s", "")
+            d2h = rec.get("d2h_gib_s", "")
+            print(f"  [{rec['api']}] {rec['mechanism']:>8} {rec['size']:>10}"
+                  f"  h2d={h2d:>6} GiB/s{frac(h2d, best_h2d)}"
+                  f"  d2h={d2h:>6} GiB/s{frac(d2h, best_d2h)}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Compute mode (vector vs matrix GEMM sweep)
 # ---------------------------------------------------------------------------
 
@@ -705,8 +864,8 @@ def parse_args():
         description="Compare GPU memory-bandwidth and compute results, recording them in CSV files.",
         epilog="With no options it runs every test in quick mode.",
     )
-    parser.add_argument("--mode", choices=["all", "bandwidth", "compute"], default="all",
-                        help="which tests to run (default: all)")
+    parser.add_argument("--mode", choices=["all", "bandwidth", "pingpong", "compute"],
+                        default="all", help="which tests to run (default: all)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--quick", action="store_true", help="fast small run (default)")
     mode.add_argument("--full", action="store_true", help="full sweep (slow)")
@@ -715,13 +874,19 @@ def parse_args():
                         help="CSV for bandwidth results (default: memory-results.csv)")
     parser.add_argument("--compute-csv", default="compute-results.csv",
                         help="CSV for compute results (default: compute-results.csv)")
-    parser.add_argument("--vendor", choices=["auto", "amd", "nvidia"], default="auto",
+    parser.add_argument("--pingpong-csv", default="pingpong-results.csv",
+                        help="CSV for ping-pong results (default: pingpong-results.csv)")
+    parser.add_argument("--vendor", choices=["auto", "amd", "intel", "nvidia"], default="auto",
                         help="GPU vendor to test; default auto-detects and runs only the matching API")
-    parser.add_argument("--skip-vulkan", action="store_true", help="bandwidth: skip the Vulkan tester")
-    parser.add_argument("--skip-hip", action="store_true", help="bandwidth: skip the HIP tester")
+    parser.add_argument("--skip-vulkan", action="store_true",
+                        help="bandwidth/pingpong: skip the Vulkan tester")
+    parser.add_argument("--skip-hip", action="store_true",
+                        help="bandwidth/pingpong: skip the HIP tester")
     parser.add_argument("--skip-rocm", action="store_true", help="compute: skip the ROCm/HIP tester")
     parser.add_argument("--skip-cuda", action="store_true",
-                        help="bandwidth/compute: skip the CUDA tester")
+                        help="bandwidth/pingpong/compute: skip the CUDA tester")
+    parser.add_argument("--skip-sycl", action="store_true",
+                        help="pingpong: skip the SYCL tester")
     parser.add_argument("--iters", type=int, default=None, help="iterations per measurement")
     parser.add_argument("--timeout", type=int, default=3600, help="timeout per tester in seconds")
     return parser.parse_args()
@@ -733,6 +898,10 @@ def main():
     rc = 0
     if args.mode in ("all", "bandwidth"):
         rc |= run_bandwidth(args, quick, args.memory_csv)
+        if args.mode == "all":
+            print()
+    if args.mode in ("all", "pingpong"):
+        rc |= run_pingpong(args, quick, args.pingpong_csv)
         if args.mode == "all":
             print()
     if args.mode in ("all", "compute"):

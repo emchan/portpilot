@@ -31,7 +31,8 @@ All scripts are AI-generated and provided "as is" - review them before running w
 | `rocm/` | ROCm/HIP: installer, health check, HIP memory tests, bandwidth helper (see `rocm/README.md`) |
 | `vulkan/` | Vulkan: capability check, memory tests and a WSL2 Dozen (dzn) setup helper (see `vulkan/README.md`) |
 | `cuda/` | NVIDIA CUDA: installer, health check, memory tests, VRAM oversubscription probe and GEMM compute sweep (see `cuda/README.md`) |
-| `test_compare.py` | Detects the GPU vendor, runs the matching memory/compute testers and records results in `memory-results.csv` / `compute-results.csv` |
+| `pingpongtest/` | Host<->device migration ping-pong for CUDA, HIP, Vulkan and SYCL (see `pingpongtest/README.md`) |
+| `test_compare.py` | Detects the GPU vendor, runs the matching memory/ping-pong/compute testers and records results in `memory-results.csv` / `pingpong-results.csv` / `compute-results.csv` |
 
 ## Quick start
 
@@ -60,6 +61,7 @@ cd .. && python3 ./test_compare.py --mode bandwidth --quick
 - CUDA on NVIDIA
 - HIP/ROCm on AMD
 - Vulkan when a hardware Vulkan ICD is present, including a user-local Mesa Dozen install from `vulkan/setup_dozen.sh` on WSL2
+- Intel GPUs (i915/xe) through Vulkan, and SYCL when a SYCL compiler is installed
 
 It parses the testers' tables and appends CSV rows tagged with the machine and GPU: hostname, environment (`linux`/`wsl`), kernel, CPU and RAM, GPU name, gfx/sm target, compute units, dedicated/shared GPU memory, and a label. That makes BIOS/UMA sweeps or different machines comparable.
 
@@ -69,20 +71,23 @@ With no options it runs everything in quick mode:
 python3 ./test_compare.py                                  # all tests, quick
 python3 ./test_compare.py --quick --label uma=8G
 python3 ./test_compare.py --mode bandwidth --quick          # Vulkan/CUDA/HIP memory tests
+python3 ./test_compare.py --mode pingpong  --quick          # host<->device migration bounce
 python3 ./test_compare.py --mode compute   --quick          # vector vs matrix GEMM sweep
 ```
 
 Options:
 
-- `--mode all|bandwidth|compute` (default `all`)
+- `--mode all|bandwidth|pingpong|compute` (default `all`)
 - `--quick` (default) / `--full`
-- `--vendor auto|amd|nvidia`
-- `--label`, `--memory-csv PATH`, `--compute-csv PATH`
+- `--vendor auto|amd|intel|nvidia`
+- `--label`, `--memory-csv PATH`, `--pingpong-csv PATH`, `--compute-csv PATH`
 - `--iters N`, `--timeout SEC`
-- `--skip-vulkan`, `--skip-hip` (bandwidth)
-- `--skip-rocm`, `--skip-cuda` (compute; `--skip-cuda` also skips the CUDA bandwidth tester)
+- `--skip-vulkan`, `--skip-hip` (bandwidth/pingpong)
+- `--skip-rocm` (compute)
+- `--skip-cuda` (bandwidth/pingpong/compute)
+- `--skip-sycl` (pingpong)
 
-Without `--label`, bandwidth mode uses the memory configuration as the label. Results accumulate in `memory-results.csv` / `compute-results.csv`; an existing file with a different schema is backed up first.
+Without `--label`, bandwidth mode uses the memory configuration as the label. Results accumulate in `memory-results.csv` / `pingpong-results.csv` / `compute-results.csv`; an existing file with a different schema is backed up first.
 
 ## Native Linux vs WSL2
 
