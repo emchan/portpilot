@@ -53,18 +53,48 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json bash ./pingpong_vulkan.s
 
 ## Measured results
 
-Quick runs (256 MiB) on a host with an RTX 3060 (discrete) and an Intel UHD
-Graphics 630 (integrated), native Linux. Fractions are relative to the
-fastest h2d / d2h row in the table.
+Full sweeps (64 MiB / 256 MiB / 1 GiB), median of 3 runs with the min-max
+range across runs in brackets, on a host with an RTX 3060 (discrete) and an
+Intel UHD Graphics 630 (integrated), native Linux. Fractions are relative to
+the fastest median h2d / d2h in each table.
 
-| GPU | API | mechanism | h2d GiB/s | h2d frac | d2h GiB/s | d2h frac |
+### RTX 3060
+
+| API | mechanism | size | h2d GiB/s | h2d frac | d2h GiB/s | d2h frac |
 |---|---|---|---|---|---|---|
-| RTX 3060 | Vulkan | copy | 10.24 | 100% | 10.48 | 100% |
-| RTX 3060 | CUDA | prefetch | 10.09 | 99% | 4.55 | 43% |
-| RTX 3060 | CUDA | managed (faults) | 6.68 | 65% | 3.23 | 31% |
-| UHD 630 | Vulkan | copy | 8.38 | 82% | 7.93 | 76% |
+| Vulkan | copy | 64 MiB | 10.03 [3.2-10.1] | 100% | 11.44 [3.8-11.7] | 100% |
+| Vulkan | copy | 256 MiB | 9.91 [3.3-10.0] | 99% | 11.26 [3.8-11.4] | 98% |
+| Vulkan | copy | 1 GiB | 9.67 [3.2-9.7] | 96% | 11.33 [3.9-11.4] | 99% |
+| CUDA | prefetch | 64 MiB | 9.95 [8.4-10.0] | 99% | 4.62 [4.5-4.7] | 40% |
+| CUDA | prefetch | 256 MiB | 9.84 [9.4-10.0] | 98% | 4.42 [4.4-4.6] | 39% |
+| CUDA | prefetch | 1 GiB | 9.63 [9.3-9.7] | 96% | 4.39 [4.2-4.4] | 38% |
+| CUDA | managed | 64 MiB | 4.91 [2.6-5.2] | 49% | 3.22 [3.1-3.3] | 28% |
+| CUDA | managed | 256 MiB | 5.96 [2.9-6.0] | 59% | 3.15 [3.1-3.2] | 28% |
+| CUDA | managed | 1 GiB | 5.94 [3.1-6.0] | 59% | 3.13 [3.1-3.1] | 27% |
 
-The CUDA rows include page-fault/migration overhead for managed memory
-(prefetch uses the copy engines, faults do not); the Vulkan rows are plain
-buffer copies. The iGPU has no PCIe hop, so its copies run in system RAM.
-Numbers vary run to run.
+### UHD 630
+
+| API | mechanism | size | h2d GiB/s | h2d frac | d2h GiB/s | d2h frac |
+|---|---|---|---|---|---|---|
+| Vulkan | copy | 64 MiB | 8.17 [8.1-8.3] | 97% | 8.30 [8.2-8.3] | 100% |
+| Vulkan | copy | 256 MiB | 8.42 [8.4-8.4] | 100% | 7.97 [7.9-8.1] | 96% |
+| Vulkan | copy | 1 GiB | 8.33 [8.3-8.4] | 99% | 8.33 [8.2-8.4] | 100% |
+
+### Findings
+
+- **No size dependence.** Throughput is flat from 64 MiB to 1 GiB, so the cost
+  is per byte (transfer limited), not per launch or per page-table setup.
+- **Prefetch is stable and reaches the copy ceiling on h2d**: ~9.6-10.0 GiB/s,
+  matching Vulkan buffer copies. Its d2h stays at ~4.4 GiB/s (~40% of Vulkan),
+  which points at UVM's eviction-to-CPU path, not the PCIe link, as the limiter.
+- **Fault-driven managed migration is unstable on h2d** (2.6-6.0 GiB/s across
+  runs) and consistently slow on d2h (~3.1-3.2 GiB/s, ~28%). The prefetch
+  advantage is a constant multiple at every size, not a warm-up amortization.
+- **Integrated GPU is flat and symmetric** at ~8.2-8.4 GiB/s in both
+  directions with under 3% spread, as expected when both heaps are DDR4.
+- One Vulkan run was uniformly ~3x slower (3.2/3.8 GiB/s); standalone reruns
+  were stable at ~10.2 GiB/s, so it was a transient clock/link/contention
+  state, not a size effect.
+- The CUDA rows include page-fault/migration overhead for managed memory
+  (prefetch uses the copy engines, faults do not); the Vulkan rows are plain
+  buffer copies. Numbers vary run to run, most of all on the fault path.
