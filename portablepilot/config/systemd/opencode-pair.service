@@ -1,0 +1,19 @@
+[Unit]
+Description=OpenCode remote pair (PortablePilot)
+After=opencode-serve.service network-online.target
+Wants=opencode-serve.service
+
+[Service]
+Type=oneshot
+User=opencode
+Group=opencode
+WorkingDirectory=/home/opencode
+# --yes required for non-interactive first-time remote acceptance
+ExecStart=/bin/sh -c '/usr/local/bin/opencode pair --remote --yes | tee /persist/opencode-pair.txt'
+RemainAfterExit=yes
+Environment=HOME=/home/opencode
+Environment=XDG_CONFIG_HOME=/home/opencode/.config
+Environment=XDG_DATA_HOME=/home/opencode/.local/share
+
+[Install]
+WantedBy=multi-user.target

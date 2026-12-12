@@ -1,0 +1,12 @@
+# PortablePilot: do not automount internal (non-USB) block devices.
+# Hardware-debug safety: internal storage must not be mounted.
+#
+# Allow the boot USB device (handled by firstboot allowlist) but ignore others
+# for udisks/desktop automount. firstboot mounts persistence by boot-disk parent only.
+
+# Ignore non-USB disks/partitions for udisks automounting
+ACTION=="add|change", SUBSYSTEM=="block", ENV{ID_BUS}!="usb", ENV{UDISKS_IGNORE}="1"
+ACTION=="add|change", SUBSYSTEM=="block", ENV{ID_BUS}!="usb", ENV{UDISKS_AUTO}="0"
+
+# Also ignore loop/ram devices from desktop automount noise (optional)
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="loop*|ram*", ENV{UDISKS_IGNORE}="1"

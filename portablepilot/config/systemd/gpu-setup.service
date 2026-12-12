@@ -1,0 +1,12 @@
+[Unit]
+Description=PortablePilot GPU detection and driver setup
+After=persist-mount.service systemd-udev-settle.service
+Wants=persist-mount.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/portablepilot-setup-gpu
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

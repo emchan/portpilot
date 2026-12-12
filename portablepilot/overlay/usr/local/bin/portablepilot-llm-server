@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Launch llama.cpp server serving the Bonsai 27B 1-bit GGUF from the persist partition.
+# Adjust MODEL path/flags for the actual artifact.
+
+MODEL="${PORTABLEPILOT_MODEL:-/persist/models/bonsai-27b-1bit.gguf}"
+HOST="${PORTABLEPILOT_LLM_HOST:-127.0.0.1}"
+PORT="${PORTABLEPILOT_LLM_PORT:-8080}"
+CTX="${PORTABLEPILOT_LLM_CTX:-8192}"
+NGL="${PORTABLEPILOT_LLM_NGL:-999}"   # GPU layers; tune per hardware / CPU-only fallback
+
+if [ ! -f "$MODEL" ]; then
+  echo "[llm-server] model not found: $MODEL" >&2
+  echo "[llm-server] place the GGUF at $MODEL (on OPENCODE_PERSIST)" >&2
+  exit 1
+fi
+
+exec /usr/local/bin/llama-server \
+  -m "$MODEL" \
+  --host "$HOST" \
+  --port "$PORT" \
+  -c "$CTX" \
+  -ngl "$NGL" \
+  --no-webui

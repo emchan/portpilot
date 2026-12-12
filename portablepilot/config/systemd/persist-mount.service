@@ -1,0 +1,14 @@
+[Unit]
+Description=Mount PortablePilot persist partition from boot USB
+DefaultDependencies=no
+After=local-fs-pre.target systemd-udev-settle.service
+Before=local-fs.target
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/portablepilot-firstboot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=local-fs.target

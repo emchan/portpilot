@@ -1,0 +1,18 @@
+[Unit]
+Description=Local LLM server (llama.cpp) for PortablePilot
+After=persist-mount.service gpu-setup.service
+Wants=persist-mount.service
+
+[Service]
+Type=simple
+User=opencode
+Group=opencode
+ExecStart=/usr/local/bin/portablepilot-llm-server
+Restart=always
+RestartSec=3
+# Model and cache live on persist
+Environment=HF_HOME=/persist/hf
+Environment=HUGGINGFACE_HUB_CACHE=/persist/hf/hub
+
+[Install]
+WantedBy=multi-user.target

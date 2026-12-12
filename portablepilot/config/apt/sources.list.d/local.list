@@ -1,0 +1,6 @@
+# Optional local on-stick package repo (mounted from persist)
+# Example (after mounting persist):
+# deb [trusted=yes] file:/persist/repo ./
+#
+# Use this for pre-baked NVIDIA drivers / llama-server / opencode debs so
+# installs work offline.

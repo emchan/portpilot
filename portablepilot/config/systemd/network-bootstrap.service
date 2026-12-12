@@ -1,0 +1,17 @@
+[Unit]
+Description=PortablePilot network bootstrap (Wi-Fi selector when offline)
+After=NetworkManager.service persist-mount.service
+Wants=NetworkManager.service
+Before=opencode-pair.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/portablepilot-network-bootstrap
+RemainAfterExit=yes
+# Allow interactive nmtui on tty1
+StandardInput=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+
+[Install]
+WantedBy=multi-user.target
