@@ -11,7 +11,7 @@ set -u
 # - runs the single-GPU collective set with world size 1 by default
 #
 # Usage: bash ./test_msccl.sh [--cpu|--gpu] [--quick] [--devices N]
-#                             [--image IMG] [--build] [--trace]
+#                             [--image IMG] [--build] [--trace] [--profile [nsys|ncu]]
 #   --cpu       CPU reference only
 #   --gpu       GPU collectives only (exit 2 when MSCCL/GPU is unavailable)
 #   --quick     one 16 MiB size, 5 iterations
@@ -19,6 +19,7 @@ set -u
 #   --image IMG container image (default nvidia/cuda:12.8.1-devel-ubuntu24.04)
 #   --build     clone and build microsoft/msccl in the container (slow)
 #   --trace     strace + MSCCL/NCCL debug logs + stack dumps (CCL_TRACE=1)
+#   --profile   Nsight profile (default nsys; ncu for Nsight Compute)
 #
 # Env:
 #   MSCCL_HOME       prebuilt MSCCL tree (searched for nccl.h and libmsccl.so)
@@ -27,9 +28,11 @@ set -u
 #   CCL_SIZES_MB     comma-separated MiB sizes for the sweep
 #   CCL_ITERS        timed iterations per size
 #   CCL_DEVICES      devices for the GPU path
-#   CCL_TRACE_DIR    where trace artifacts are written (default ./ccl-trace)
+#   CCL_LOG_DIR      where trace/profile artifacts are written (default ./ccl-trace)
+#   CCL_TRACE_DIR    alias for CCL_LOG_DIR
 #   CCL_GDB=1        with --trace: attach gdb and dump stacks
 #   CCL_TRACE_LIBS=1 with --trace: LD_DEBUG=libs (dynamic linker calls)
+#   CCL_PROFILE_INSTALL=0  do not install Nsight Systems in the container
 #   NVCC, NVCC_FLAGS compiler overrides
 #
 # Requires: podman. Without MSCCL_HOME (or --build) the GPU test is skipped and
@@ -41,7 +44,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$here/../ccl_common.sh"
 
 usage() {
-  sed -n '5,36p' "$0" | sed 's/^# \{0,1\}//'
+  awk '/^# Usage/ { on = 1 } on && /^#/ { sub(/^# ?/, ""); print; next } on { exit }' "$0"
 }
 
 image="${CCL_IMAGE:-docker.io/nvidia/cuda:12.8.1-devel-ubuntu24.04}"
@@ -58,6 +61,10 @@ while (($#)); do
     --quick) quick=1 ;;
     --build) build_msccl=1 ;;
     --trace) export CCL_TRACE=1 ;;
+    --profile=*) export CCL_PROFILE="${1#--profile=}" ;;
+    --profile)
+      if (($# >= 2)) && [[ "$2" != --* ]]; then export CCL_PROFILE="$2"; shift
+      else export CCL_PROFILE=nsys; fi ;;
     --devices)
       (($# >= 2)) || ccl_die "--devices needs a value"
       devices="$2"; shift ;;
@@ -84,7 +91,7 @@ iter_args=()
 [[ -n "${CCL_ITERS:-}" ]] && iter_args=(--iters "$CCL_ITERS")
 
 logdir=""
-ccl_trace_enabled && logdir="$(ccl_trace_dir msccl)"
+if ccl_trace_enabled || ccl_profile_enabled; then logdir="$(ccl_trace_dir msccl)"; fi
 
 build="$(mktemp -d "${TMPDIR:-/tmp}/ccl-build.XXXXXX")"
 trap 'rm -rf "$build"' EXIT
@@ -133,7 +140,7 @@ fi
 rc=0
 if [[ "$mode" != gpu ]]; then
   ccl_log "CPU reference all-reduce"
-  ccl_run "$logdir" cpu -- "$bin" --cpu \
+  ccl_exec "$logdir" cpu -- "$bin" --cpu \
     "${quick_args[@]+"${quick_args[@]}"}" \
     "${size_args[@]+"${size_args[@]}"}" \
     "${iter_args[@]+"${iter_args[@]}"}"
@@ -149,7 +156,7 @@ if [[ "$mode" != cpu ]]; then
     ccl_warn "MSCCL is not available; GPU test skipped (CPU reference ran)"
   else
     ccl_log "MSCCL single-GPU collectives ($devices device(s))"
-    ccl_run "$logdir" gpu -- "$bin" --gpu --devices "$devices" \
+    ccl_exec "$logdir" gpu -- "$bin" --gpu --devices "$devices" \
       "${quick_args[@]+"${quick_args[@]}"}" \
       "${size_args[@]+"${size_args[@]}"}" \
       "${iter_args[@]+"${iter_args[@]}"}"

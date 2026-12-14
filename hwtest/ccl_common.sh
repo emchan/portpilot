@@ -20,6 +20,9 @@ ccl_in_container() {
 }
 
 ccl_trace_enabled() { [[ "${CCL_TRACE:-0}" != 0 && -n "${CCL_TRACE:-}" ]]; }
+ccl_profile_enabled() { [[ -n "${CCL_PROFILE:-}" && "${CCL_PROFILE:-0}" != 0 ]]; }
+
+ccl_log_root() { printf '%s\n' "${CCL_LOG_DIR:-${CCL_TRACE_DIR:-$PWD/ccl-trace}}"; }
 
 # NVIDIA GPU flags for `podman run`, one argument per line (empty if unavailable).
 # Order: CDI -> NVIDIA Container Toolkit -> manual device + driver bind mounts.
@@ -79,6 +82,7 @@ ccl_reexec() {
   fi
   [[ -t 0 && -t 1 ]] && run+=(-t)
   ccl_trace_enabled && run+=(--cap-add=SYS_PTRACE)
+  ccl_profile_enabled && run+=(--cap-add=SYS_ADMIN --security-opt seccomp=unconfined)
 
   if [[ "$want_gpu" == 1 ]]; then
     local -a gpu=()
@@ -109,11 +113,11 @@ ccl_reexec() {
   exec podman "${run[@]}" "$image" bash "$script" "$@"
 }
 
-# Directory for trace artifacts (created on demand).
+# Directory for trace/profile artifacts (created on demand).
 ccl_trace_dir() {
   local lib="$1"
-  local root="${CCL_TRACE_DIR:-$PWD/ccl-trace}"
-  local dir="$root/$lib-$(date +%Y%m%d-%H%M%S)"
+  local dir
+  dir="$(ccl_log_root)/$lib-$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$dir" && printf '%s\n' "$dir"
 }
 
@@ -178,4 +182,83 @@ ccl_run() {
   unset LD_DEBUG
   ccl_info "trace artifacts: $logdir"
   return "$rc"
+}
+
+# Make sure the requested profiler exists in the (ephemeral) container.
+ccl_profile_prepare() {
+  local mode="$1"
+  case "$mode" in
+    nsys)
+      have_cmd nsys && return 0
+      if [[ "${CCL_PROFILE_INSTALL:-1}" == 1 && "$(id -u)" == 0 ]] && have_cmd apt-get; then
+        local pkg="${CCL_NSYS_PACKAGE:-nsight-systems-2024.2.3}"
+        ccl_log "installing Nsight Systems in the container ($pkg, ~340 MB)"
+        apt-get update -qq && \
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$pkg" >/dev/null 2>&1 || \
+          ccl_warn "could not install $pkg; set CCL_NSYS_PACKAGE or CCL_PROFILE_INSTALL=0"
+      else
+        ccl_warn "nsys not found (install nsight-systems in the image or allow CCL_PROFILE_INSTALL=1)"
+      fi
+      ;;
+    ncu)
+      have_cmd ncu || ccl_warn "ncu not found in the container (it ships with the CUDA toolkit)"
+      ;;
+  esac
+}
+
+# Profile a command with Nsight Systems (default) or Nsight Compute.
+# usage: ccl_profile <logdir> <label> -- <command...>
+ccl_profile() {
+  local logdir="$1" label="$2"
+  shift 2
+  [[ "${1:-}" == "--" ]] && shift
+
+  local mode="${CCL_PROFILE:-nsys}"
+  [[ "$mode" == 1 ]] && mode=nsys
+  mkdir -p "$logdir"
+  ccl_profile_prepare "$mode"
+
+  case "$mode" in
+    nsys)
+      have_cmd nsys || { ccl_warn "running without profiling"; "$@"; return $?; }
+      NCCL_NVTX="${NCCL_NVTX:-1}" nsys profile \
+        --force-overwrite=true --trace="${CCL_NSYS_TRACE:-cuda,nvtx,osrt}" \
+        --sample=none --cpuctxsw=none \
+        -o "$logdir/nsys-$label" "$@" 2>&1 | tee "$logdir/nsys-$label.log"
+      local rc=${PIPESTATUS[0]}
+      if [[ -f "$logdir/nsys-$label.nsys-rep" ]]; then
+        nsys stats --force-export=true \
+          --report "${CCL_NSYS_REPORTS:-cuda_api_sum,cuda_gpu_mem_time_sum,cuda_gpu_kern_sum,nvtx_sum}" \
+          "$logdir/nsys-$label.nsys-rep" >"$logdir/nsys-stats-$label.txt" 2>&1 || true
+        nsys export --force-overwrite=true --type sqlite \
+          -o "$logdir/nsys-$label.sqlite" "$logdir/nsys-$label.nsys-rep" >/dev/null 2>&1 || true
+      fi
+      ccl_info "profile artifacts: $logdir (nsys-$label.nsys-rep, .sqlite, nsys-stats-$label.txt)"
+      return "$rc"
+      ;;
+    ncu)
+      have_cmd ncu || { ccl_warn "running without profiling"; "$@"; return $?; }
+      ncu --target-processes all --clock-control none --set "${CCL_NCU_SET:-basic}" \
+        --csv --page raw "$@" >"$logdir/ncu-$label.csv" 2>"$logdir/ncu-$label.err"
+      local rc=$?
+      grep -E '^(==PROF|==WARNING|==ERROR)' "$logdir/ncu-$label.err" | tail -5 >&2 || true
+      ccl_info "profile artifacts: $logdir (ncu-$label.csv, ncu-$label.err)"
+      return "$rc"
+      ;;
+    *)
+      ccl_warn "unknown CCL_PROFILE='$mode' (use nsys or ncu); running normally"
+      "$@"
+      return $?
+      ;;
+  esac
+}
+
+# Run a command with the requested instrumentation: profiler wins over strace.
+ccl_exec() {
+  if ccl_profile_enabled; then
+    ccl_trace_enabled && ccl_warn "--trace and --profile are both set; profiling only"
+    ccl_profile "$@"
+  else
+    ccl_run "$@"
+  fi
 }

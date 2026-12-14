@@ -10,22 +10,25 @@ set -u
 #   reduce-scatter, all-to-all, send/recv) with world size 1 by default
 #
 # Usage: bash ./test_rccl.sh [--cpu|--gpu] [--quick] [--devices N]
-#                            [--image IMG] [--trace]
+#                            [--image IMG] [--trace] [--profile [nsys|ncu]]
 #   --cpu       CPU reference only
 #   --gpu       GPU collectives only (exit 2 when no GPU is available)
 #   --quick     one 16 MiB size, 5 iterations
 #   --devices N ranks/devices for the GPU path (default 1)
 #   --image IMG container image (default rocm/dev-ubuntu-24.04:latest)
 #   --trace     strace + RCCL debug logs + stack dumps (CCL_TRACE=1)
+#   --profile   Nsight profile (default nsys; ncu for Nsight Compute)
 #
 # Env:
 #   CCL_IMAGE        container image override
 #   CCL_SIZES_MB     comma-separated MiB sizes for the sweep
 #   CCL_ITERS        timed iterations per size
 #   CCL_DEVICES      devices for the GPU path
-#   CCL_TRACE_DIR    where trace artifacts are written (default ./ccl-trace)
+#   CCL_LOG_DIR      where trace/profile artifacts are written (default ./ccl-trace)
+#   CCL_TRACE_DIR    alias for CCL_LOG_DIR
 #   CCL_GDB=1        with --trace: attach gdb and dump stacks
 #   CCL_TRACE_LIBS=1 with --trace: LD_DEBUG=libs (dynamic linker calls)
+#   CCL_PROFILE_INSTALL=0  do not install Nsight Systems in the container
 #   HIPCC, HIPCC_FLAGS compiler overrides
 #
 # Requires: podman. GPU passthrough needs /dev/kfd and /dev/dri on the host;
@@ -36,7 +39,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$here/../ccl_common.sh"
 
 usage() {
-  sed -n '5,34p' "$0" | sed 's/^# \{0,1\}//'
+  awk '/^# Usage/ { on = 1 } on && /^#/ { sub(/^# ?/, ""); print; next } on { exit }' "$0"
 }
 
 image="${CCL_IMAGE:-docker.io/rocm/dev-ubuntu-24.04:latest}"
@@ -51,6 +54,10 @@ while (($#)); do
     --gpu) mode=gpu ;;
     --quick) quick=1 ;;
     --trace) export CCL_TRACE=1 ;;
+    --profile=*) export CCL_PROFILE="${1#--profile=}" ;;
+    --profile)
+      if (($# >= 2)) && [[ "$2" != --* ]]; then export CCL_PROFILE="$2"; shift
+      else export CCL_PROFILE=nsys; fi ;;
     --devices)
       (($# >= 2)) || ccl_die "--devices needs a value"
       devices="$2"; shift ;;
@@ -77,7 +84,7 @@ iter_args=()
 [[ -n "${CCL_ITERS:-}" ]] && iter_args=(--iters "$CCL_ITERS")
 
 logdir=""
-ccl_trace_enabled && logdir="$(ccl_trace_dir rccl)"
+if ccl_trace_enabled || ccl_profile_enabled; then logdir="$(ccl_trace_dir rccl)"; fi
 
 build="$(mktemp -d "${TMPDIR:-/tmp}/ccl-build.XXXXXX")"
 trap 'rm -rf "$build"' EXIT
@@ -116,7 +123,7 @@ fi
 rc=0
 if [[ "$mode" != gpu ]]; then
   ccl_log "CPU reference all-reduce"
-  ccl_run "$logdir" cpu -- "$bin" --cpu \
+  ccl_exec "$logdir" cpu -- "$bin" --cpu \
     "${quick_args[@]+"${quick_args[@]}"}" \
     "${size_args[@]+"${size_args[@]}"}" \
     "${iter_args[@]+"${iter_args[@]}"}"
@@ -125,7 +132,7 @@ fi
 
 if [[ "$mode" != cpu ]]; then
   ccl_log "RCCL single-GPU collectives ($devices device(s))"
-  ccl_run "$logdir" gpu -- "$bin" --gpu --devices "$devices" \
+  ccl_exec "$logdir" gpu -- "$bin" --gpu --devices "$devices" \
     "${quick_args[@]+"${quick_args[@]}"}" \
     "${size_args[@]+"${size_args[@]}"}" \
     "${iter_args[@]+"${iter_args[@]}"}"

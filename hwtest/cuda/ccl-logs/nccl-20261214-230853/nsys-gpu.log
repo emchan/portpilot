@@ -1,0 +1,20 @@
+[ccl] library=nccl mode=gpu devices=1 visible=1 version=22501 iters=5
+
+== collective correctness (16 MiB payload, 1 rank(s)) ==
+collective       size_MiB      iters    algbw_GiB/s    busbw_GiB/s      max_err result
+allreduce               -          -              -              -    0.000e+00 OK
+broadcast               -          -              -              -    0.000e+00 OK
+allgather               -          -              -              -    0.000e+00 OK
+reducescatter           -          -              -              -    0.000e+00 OK
+alltoall                -          -              -              -            - SKIP (needs >= 2 ranks)
+sendrecv                -          -              -              -            - SKIP (needs >= 2 ranks)
+
+== all-reduce bandwidth ==
+collective       size_MiB      iters    algbw_GiB/s    busbw_GiB/s      max_err result
+allreduce              16          5        149.953        149.953            - OK
+
+[ccl] GPU collectives: all checks passed (1 rank(s) on nccl)
+Generating '/tmp/nsys-report-7452.qdstrm'
+[1/1] [0%                          ] nsys-gpu.nsys-rep[1/1] [0%                          ] nsys-gpu.nsys-rep[1/1] [====================85%     ] nsys-gpu.nsys-rep[1/1] [========================98% ] nsys-gpu.nsys-rep[1/1] [========================100%] nsys-gpu.nsys-rep[1/1] [========================100%] nsys-gpu.nsys-rep
+Generated:
+    /home/emchan/portpilot/hwtest/cuda/ccl-logs/nccl-20261214-230853/nsys-gpu.nsys-rep

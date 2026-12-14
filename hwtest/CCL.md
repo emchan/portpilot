@@ -124,6 +124,7 @@ Common to `test_nccl.sh`, `test_rccl.sh` and `test_msccl.sh`:
 | `--devices N` | ranks/devices for the GPU path (default 1) |
 | `--image IMG` | Podman image override |
 | `--trace` | trace mode (see below) |
+| `--profile [nsys\|ncu]` | Nsight profile (default `nsys`; see below) |
 | `--build` | MSCCL only: clone and build `microsoft/msccl` |
 
 Environment knobs:
@@ -135,7 +136,12 @@ Environment knobs:
 | `CCL_ITERS` | timed iterations per size |
 | `CCL_DEVICES` | devices for the GPU path |
 | `CCL_CPU_MAX_MB` | CPU reference payload cap (default 16 MiB) |
-| `CCL_TRACE_DIR` | trace artifact directory (default `./ccl-trace`) |
+| `CCL_LOG_DIR` | where trace/profile artifacts are written (default `./ccl-trace`) |
+| `CCL_TRACE_DIR` | alias for `CCL_LOG_DIR` |
+| `CCL_PROFILE` | `nsys` or `ncu` (same as `--profile`) |
+| `CCL_PROFILE_INSTALL` | `0` disables installing Nsight Systems in the container |
+| `CCL_NSYS_TRACE`, `CCL_NSYS_REPORTS` | override the nsys trace set / stats reports |
+| `CCL_NCU_SET` | Nsight Compute section set (default `basic`) |
 | `NVCC` / `NVCC_FLAGS`, `HIPCC` / `HIPCC_FLAGS` | compiler overrides |
 | `MSCCL_HOME`, `MSCCL_BUILD` | MSCCL tree / build switch |
 
@@ -178,6 +184,57 @@ gdb-<label>.log       stack dump (CCL_GDB=1)
 bash ./test_nccl.sh --gpu --trace --quick
 CCL_GDB=1 CCL_TRACE_LIBS=1 bash ./test_nccl.sh --gpu --trace
 ```
+
+## Profiling
+
+`--profile` (or `CCL_PROFILE=nsys|ncu`) collects an NVIDIA GPU profile. `--trace`
+and `--profile` can be combined, but profiling wins; the strace wrapper is
+skipped in that case.
+
+| Mode | Tool | Records |
+|---|---|---|
+| `nsys` (default) | Nsight Systems | CUDA API calls, GPU memcpys/memsets, kernels, NVTX and OS runtime ranges |
+| `ncu` | Nsight Compute | Per-kernel metrics (the `basic` section set by default) |
+
+Artifacts land in the same `<logdir>` as traces:
+
+```
+nsys-<label>.nsys-rep    Nsight Systems report (open with nsys-ui)
+nsys-<label>.sqlite      exported database (query with sqlite3)
+nsys-stats-<label>.txt   cuda_api_sum / cuda_gpu_mem_time_sum / cuda_gpu_kern_sum / nvtx_sum
+nsys-<label>.log        profiler console output
+ncu-<label>.csv         per-kernel metrics (ncu mode)
+ncu-<label>.err         profiler diagnostics (ncu mode)
+```
+
+Examples:
+
+```bash
+bash ./test_nccl.sh --gpu --quick --profile            # nsys
+bash ./test_nccl.sh --gpu --quick --profile ncu        # ncu
+CCL_LOG_DIR=./ccl-logs bash ./test_nccl.sh --gpu --profile
+```
+
+Notes:
+
+- Nsight Systems is installed in the ephemeral container on demand
+  (~340 MB; `CCL_PROFILE_INSTALL=0` disables it). Nsight Compute ships with the
+  CUDA toolkit image.
+- Profiling adds `--cap-add=SYS_ADMIN --security-opt seccomp=unconfined` to the
+  Podman invocation.
+- With one rank NCCL performs copies rather than launching compute kernels:
+  `ncu` reports `No kernels were profiled` and the nsys kernel summary is empty.
+  nsys still records the API and memcpy timeline; use `--devices N` (N GPUs) for
+  kernel-level work.
+- Read a report with `nsys-ui`, `ncu-ui`, or query the sqlite directly:
+  `sqlite3 nsys-gpu.sqlite 'select name, count(*) from CUPTI_ACTIVITY_KIND_RUNTIME group by name;'`
+
+A committed example is `cuda/ccl-logs/nccl-20261214-230853/` (RTX 3060, one
+rank, 16 MiB quick run). nsys shows the NCCL memory-pool setup dominating the
+CUDA API calls - 194 `cuMemUnmap` (11.0 ms), 194 `cuMemSetAccess` (6.5 ms), 194
+`cuMemCreate` (3.1 ms) - while the actual data movement is 8 `cudaMemcpy`
+calls (23.6 ms, ~42% of API time) and, on the GPU timeline, 4 D2H copies
+(13.0 ms), 134 H2D copies (9.6 ms), 11 D2D copies (1.1 ms) and 194 memsets.
 
 ## Measured results
 
