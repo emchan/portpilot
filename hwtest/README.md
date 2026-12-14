@@ -322,5 +322,6 @@ On AMD APU/iGPU systems (e.g. Radeon 780M / gfx1103) the GPU is integrated into 
 
 - These are helper scripts, not an official AMD/NVIDIA installer flow beyond what they automate. Review before running on production systems.
 - The CUDA scripts have been exercised under WSL2 on an NVIDIA RTX 3060 (distro CUDA 11.5 toolkit); the WSL-specific driver handling is covered in `cuda/README.md`.
+- The CCL tests ([`CCL.md`](CCL.md)) run inside Podman. When the NVIDIA Container Toolkit/CDI is not installed, `ccl_common.sh` passes `/dev/nvidia*` and the host driver libraries directly into the container; NCCL was verified this way on an RTX 3060 (single rank, ~143-155 GiB/s all-reduce above 1 MiB). RCCL needs an AMD GPU and MSCCL needs a build or `MSCCL_HOME`.
 - The VRAM oversubscription probe measures the Windows shared GPU memory pool (WDDM) on WSL2, not Linux HMM/UVM; it uses plain `cudaMalloc`, and native Linux oversubscription behavior is not covered.
 - On WSL2, Vulkan through Mesa Dozen (`vulkan/setup_dozen.sh`) is non-conformant ("testing use only"); compare its rows with CUDA/HIP as indicative rather than as driver quality. Details in `vulkan/README.md`.
