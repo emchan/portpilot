@@ -1,0 +1,65 @@
+[ccl-trace] trace enabled (send SIGUSR1 to dump a stack)
+[ccl-trace] --- stack: main ---
+/tmp/ccl-build.YB36gk/ccl_collectives(+0xb6b1)[0x5c0b00f626b1]
+/tmp/ccl-build.YB36gk/ccl_collectives(main+0x5d2)[0x5c0b00f60102]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x755b8de8a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x755b8de8a28b]
+/tmp/ccl-build.YB36gk/ccl_collectives(_start+0x25)[0x5c0b00f62425]
+[ccl-trace] mode=gpu sizes=1 iters=5
+[ccl-trace] --- stack: phase ---
+/tmp/ccl-build.YB36gk/ccl_collectives(+0xb6b1)[0x5c0b00f626b1]
+/tmp/ccl-build.YB36gk/ccl_collectives(main+0x29b)[0x5c0b00f5fdcb]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x755b8de8a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x755b8de8a28b]
+/tmp/ccl-build.YB36gk/ccl_collectives(_start+0x25)[0x5c0b00f62425]
+[ccl-trace] ncclCommInitAll: 1 device(s)
+[ccl-trace] --- stack: phase ---
+/tmp/ccl-build.YB36gk/ccl_collectives(+0xb6b1)[0x5c0b00f626b1]
+/tmp/ccl-build.YB36gk/ccl_collectives(main+0x19ff)[0x5c0b00f6152f]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x755b8de8a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x755b8de8a28b]
+/tmp/ccl-build.YB36gk/ccl_collectives(_start+0x25)[0x5c0b00f62425]
+[ccl-trace] allreduce: 1 ranks, 4194304 floats
+[ccl-trace] --- stack: phase ---
+/tmp/ccl-build.YB36gk/ccl_collectives(+0xb6b1)[0x5c0b00f626b1]
+/tmp/ccl-build.YB36gk/ccl_collectives(main+0x1e29)[0x5c0b00f61959]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x755b8de8a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x755b8de8a28b]
+/tmp/ccl-build.YB36gk/ccl_collectives(_start+0x25)[0x5c0b00f62425]
+[ccl-trace] broadcast: 1 ranks, 4194304 floats
+[ccl-trace] --- stack: phase ---
+/tmp/ccl-build.YB36gk/ccl_collectives(+0xb6b1)[0x5c0b00f626b1]
+/tmp/ccl-build.YB36gk/ccl_collectives(main+0x1fa7)[0x5c0b00f61ad7]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x755b8de8a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x755b8de8a28b]
+/tmp/ccl-build.YB36gk/ccl_collectives(_start+0x25)[0x5c0b00f62425]
+[ccl-trace] allgather: 1 ranks, 4194304 floats each
+[ccl-trace] --- stack: phase ---
+/tmp/ccl-build.YB36gk/ccl_collectives(+0xb6b1)[0x5c0b00f626b1]
+/tmp/ccl-build.YB36gk/ccl_collectives(main+0x2058)[0x5c0b00f61b88]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x755b8de8a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x755b8de8a28b]
+/tmp/ccl-build.YB36gk/ccl_collectives(_start+0x25)[0x5c0b00f62425]
+[ccl-trace] reducescatter: 1 ranks, 4194304 floats each
+[ccl-trace] --- stack: phase ---
+/tmp/ccl-build.YB36gk/ccl_collectives(+0xb6b1)[0x5c0b00f626b1]
+/tmp/ccl-build.YB36gk/ccl_collectives(main+0x2215)[0x5c0b00f61d45]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x755b8de8a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x755b8de8a28b]
+/tmp/ccl-build.YB36gk/ccl_collectives(_start+0x25)[0x5c0b00f62425]
+[ccl] library=nccl mode=gpu devices=1 visible=1 version=22501 iters=5
+
+== collective correctness (16 MiB payload, 1 rank(s)) ==
+collective       size_MiB      iters    algbw_GiB/s    busbw_GiB/s      max_err result
+allreduce               -          -              -              -    0.000e+00 OK
+broadcast               -          -              -              -    0.000e+00 OK
+allgather               -          -              -              -    0.000e+00 OK
+reducescatter           -          -              -              -    0.000e+00 OK
+alltoall                -          -              -              -            - SKIP (needs >= 2 ranks)
+sendrecv                -          -              -              -            - SKIP (needs >= 2 ranks)
+
+== all-reduce bandwidth ==
+collective       size_MiB      iters    algbw_GiB/s    busbw_GiB/s      max_err result
+allreduce              16          5        137.244        137.244            - OK
+
+[ccl] GPU collectives: all checks passed (1 rank(s) on nccl)

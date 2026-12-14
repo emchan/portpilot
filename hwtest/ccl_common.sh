@@ -22,12 +22,30 @@ ccl_in_container() {
 ccl_trace_enabled() { [[ "${CCL_TRACE:-0}" != 0 && -n "${CCL_TRACE:-}" ]]; }
 
 # NVIDIA GPU flags for `podman run`, one argument per line (empty if unavailable).
+# Order: CDI -> NVIDIA Container Toolkit -> manual device + driver bind mounts.
 ccl_nvidia_gpu_args() {
   if [[ -f /etc/cdi/nvidia.yaml ]] || [[ -f /var/run/cdi/nvidia.yaml ]]; then
     printf '%s\n' --device nvidia.com/gpu=all
-  elif have_cmd nvidia-container-toolkit || have_cmd nvidia-container-runtime; then
-    printf '%s\n' --gpus all
+    return 0
   fi
+  if have_cmd nvidia-container-toolkit || have_cmd nvidia-container-runtime; then
+    printf '%s\n' --gpus all
+    return 0
+  fi
+  # Manual fallback: pass the device nodes and the host driver userspace.
+  # Works when the host driver matches the container's CUDA userland, but it
+  # bypasses the toolkit's version checks.
+  [[ -e /dev/nvidia0 && -e /dev/nvidiactl ]] || return 0
+  ccl_warn "NVIDIA Container Toolkit/CDI not found; using manual device + driver bind mounts" >&2
+  local dev
+  for dev in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset; do
+    [[ -e "$dev" ]] && printf '%s\n' --device "$dev"
+  done
+  local lib path
+  for lib in libcuda.so.1 libnvidia-ptxjitcompiler.so.1 libnvidia-ml.so.1; do
+    path="$(ldconfig -p 2>/dev/null | awk -v l="$lib" '$1==l && /x86-64/ {print $NF; exit}')"
+    [[ -n "$path" ]] && printf '%s\n' -v "$path:$path:ro"
+  done
 }
 
 # AMD GPU flags for `podman run`, one argument per line (empty if unavailable).

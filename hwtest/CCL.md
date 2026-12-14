@@ -34,7 +34,7 @@ run inside that container.
 
 | Library | Default image | GPU passthrough |
 |---|---|---|
-| NCCL | `docker.io/nvidia/cuda:12.8.1-devel-ubuntu24.04` (ships `libnccl2`/`libnccl-dev`) | NVIDIA CDI (`--device nvidia.com/gpu=all`) or `--gpus all` with the NVIDIA Container Toolkit |
+| NCCL | `docker.io/nvidia/cuda:12.8.1-devel-ubuntu24.04` (ships `libnccl2`/`libnccl-dev`) | NVIDIA CDI, the NVIDIA Container Toolkit, or a manual device + driver bind-mount fallback |
 | RCCL | `docker.io/rocm/dev-ubuntu-24.04:latest` | `--device /dev/kfd --device /dev/dri --group-add keep-groups` |
 | MSCCL | `docker.io/nvidia/cuda:12.8.1-devel-ubuntu24.04` | same as NCCL |
 
@@ -47,10 +47,13 @@ For NVIDIA CDI, generate a spec once on the host:
 sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
 ```
 
-Without CDI or the NVIDIA Container Toolkit the scripts warn and skip the GPU
-run; the CPU reference still runs. Under WSL2, GPU access from inside Podman
-depends on the WSL driver plus that toolkit, so CPU mode is the reliable path
-there.
+Without CDI or the NVIDIA Container Toolkit, `ccl_common.sh` falls back to
+passing `/dev/nvidia*` and the host driver libraries (`libcuda`,
+`libnvidia-ptxjitcompiler`, `libnvidia-ml`) into the container. That bypasses
+the toolkit's version checks, so use it when the host driver matches the
+image's CUDA userland. GPU mode still exits `2` when no device is visible.
+Under WSL2, GPU access from inside Podman depends on the WSL driver plus the
+toolkit, so CPU mode is the reliable path there.
 
 ## What is tested
 
@@ -185,13 +188,25 @@ rank buffer, quick run; figures vary run to run):
 |---|---:|---:|---:|---:|---:|---|
 | all-reduce | 16 MiB | 6 | 2.24 GiB/s | 3.73 GiB/s | 0 | OK |
 
-GPU results inside Podman are not recorded here yet: this host has no NVIDIA
-CDI spec or container toolkit, so the GPU run is skipped inside the container
-(`[ccl] no GPU device is visible`). The GPU code path compiles against NCCL in
-the CUDA image and exits cleanly with code `2`; on a host with GPU passthrough
-configured the same command runs the collectives. RCCL was not exercised here
-(no AMD GPU); its script shares the harness and only differs in compiler and
-image.
+NCCL on one RTX 3060 inside Podman (CUDA 12.8.1 image, driver 595.112.07
+passed through manually, 20 iterations per size):
+
+| Size | Alg. bandwidth | Bus bandwidth |
+|---:|---:|---:|
+| 1 MiB | 276.9 GiB/s | 276.9 GiB/s |
+| 4 MiB | 142.9 GiB/s | 142.9 GiB/s |
+| 16 MiB | 151.9 GiB/s | 151.9 GiB/s |
+| 64 MiB | 154.4 GiB/s | 154.4 GiB/s |
+| 256 MiB | 155.1 GiB/s | 155.1 GiB/s |
+
+With one rank bus bandwidth equals algorithm bandwidth, so these are local
+round-trip numbers, not fabric numbers. The 1 MiB point is cache-resident; from
+4 MiB up the all-reduce settles at ~143-155 GiB/s (roughly 40-43% of the card's
+360 GB/s spec bandwidth). All collectives checked correct at the 256 MiB
+payload; all-to-all and send/recv are skipped at world size 1.
+
+RCCL was not exercised here (no AMD GPU); its script shares the harness and
+only differs in compiler and image.
 
 ## Notes and caveats
 
@@ -214,5 +229,9 @@ image.
   build, and the script searches it for `nccl.h` and `libmsccl.so`.
 - **Images are large.** The CUDA devel image is several GB and the ROCm devel
   image more; Podman pulls them on first use.
+- **Manual NVIDIA passthrough skips toolkit checks.** When CDI and the
+  container toolkit are absent the scripts bind the device nodes and host
+  driver libraries directly; a driver/userland mismatch then shows up as a CUDA
+  or NCCL init error rather than an early toolkit warning.
 - The container's `/tmp` is ephemeral; builds happen there, while trace logs are
   written under the mounted repo so they survive the run.
