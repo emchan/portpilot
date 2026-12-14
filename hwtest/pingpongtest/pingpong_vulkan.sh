@@ -153,6 +153,7 @@ int main(int argc, char **argv) {
 
   VkCommandPoolCreateInfo pci = {0};
   pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   pci.queueFamilyIndex = family;
   VkCommandPool pool;
   VK_CHECK(vkCreateCommandPool(dev, &pci, NULL, &pool));
