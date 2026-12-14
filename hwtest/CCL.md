@@ -1,0 +1,218 @@
+# CCL tests (NCCL, RCCL, MSCCL)
+
+Collective-communication tests for NVIDIA **NCCL**, AMD **RCCL** and Microsoft
+**MSCCL**, plus a portable CPU reference. Every test runs inside a **Podman
+container**, and each library test has two modes: a CPU reference and a
+single-GPU collective run.
+
+The CPU mode is the harness's own OpenMP all-reduce; NCCL/RCCL/MSCCL are
+GPU-only libraries, so CPU mode validates the test logic and gives a baseline,
+while GPU mode exercises the library. When no GPU is visible, GPU mode exits
+with code `2` instead of silently "passing" on the CPU.
+
+All scripts are AI-generated and provided "as is" - review them before running.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `ccl_collectives.c` | Shared C harness: NCCL-compatible GPU collectives + CPU/OpenMP reference |
+| `ccl_common.sh` | Shared shell helpers: Podman re-exec, GPU passthrough flags, trace plumbing |
+| `cuda/test_nccl.sh` | NCCL test in a CUDA Podman image |
+| `rocm/test_rccl.sh` | RCCL test in a ROCm Podman image |
+| `msccl/test_msccl.sh` | MSCCL test in a CUDA Podman image (MSCCL is its own library, so it gets its own subfolder) |
+
+MSCCL lives in `msccl/` rather than under `cuda/` or `rocm/`: it is a separate
+library layered over the NCCL API (the original MSCCL targets NVIDIA, MSCCL++
+also supports AMD), not a vendor runtime like NCCL or RCCL.
+
+## Container model
+
+The scripts refuse to run the tests on the host. On first invocation they
+re-exec themselves in `podman run` and set `CCL_IN_CONTAINER=1`; the tests then
+run inside that container.
+
+| Library | Default image | GPU passthrough |
+|---|---|---|
+| NCCL | `docker.io/nvidia/cuda:12.8.1-devel-ubuntu24.04` (ships `libnccl2`/`libnccl-dev`) | NVIDIA CDI (`--device nvidia.com/gpu=all`) or `--gpus all` with the NVIDIA Container Toolkit |
+| RCCL | `docker.io/rocm/dev-ubuntu-24.04:latest` | `--device /dev/kfd --device /dev/dri --group-add keep-groups` |
+| MSCCL | `docker.io/nvidia/cuda:12.8.1-devel-ubuntu24.04` | same as NCCL |
+
+Override the image with `--image IMG` or `CCL_IMAGE`. CPU mode needs no GPU
+passthrough and works in any of these images.
+
+For NVIDIA CDI, generate a spec once on the host:
+
+```bash
+sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+```
+
+Without CDI or the NVIDIA Container Toolkit the scripts warn and skip the GPU
+run; the CPU reference still runs. Under WSL2, GPU access from inside Podman
+depends on the WSL driver plus that toolkit, so CPU mode is the reliable path
+there.
+
+## What is tested
+
+`ccl_collectives.c` builds against `nccl.h` and links `-lnccl`, `-lrccl` or
+`-lmsccl`; the three APIs are source-compatible.
+
+| Collective | Calls used | CPU reference | Single GPU (world size 1) |
+|---|---|---|---|
+| all-reduce | `ncclAllReduce` | yes | yes |
+| broadcast | `ncclBroadcast` | - | yes |
+| all-gather | `ncclAllGather` | - | yes |
+| reduce-scatter | `ncclReduceScatter` | - | yes |
+| all-to-all | grouped `ncclSend`/`ncclRecv` | - | needs >= 2 ranks |
+| send/recv ring | grouped `ncclSend`/`ncclRecv` | - | needs >= 2 ranks |
+
+Every collective checks results against a computed reference and reports the
+maximum absolute error. The all-reduce is also timed over a size sweep
+(1, 4, 16, 64, 256 MiB by default) and reports algorithm and bus bandwidth:
+
+- **algorithm bandwidth** = payload bytes / time
+- **bus bandwidth** = algorithm bandwidth scaled by `2*(n-1)/n` for `n` ranks
+  (equal to algorithm bandwidth at `n = 1`)
+
+With one rank the collective is a local round trip: it proves the library
+initializes, creates a communicator, accepts the data type, and moves the
+buffers correctly, but it cannot exercise inter-GPU transport. Use
+`--devices N` on a host with `N` GPUs to run more ranks in one process.
+
+## Quick start
+
+NCCL (NVIDIA):
+
+```bash
+cd cuda
+bash ./test_nccl.sh                 # CPU reference + single-GPU NCCL
+bash ./test_nccl.sh --quick         # one 16 MiB size
+bash ./test_nccl.sh --cpu           # CPU reference only
+bash ./test_nccl.sh --gpu --trace   # GPU only, with tracing
+```
+
+RCCL (AMD):
+
+```bash
+cd rocm
+bash ./test_rccl.sh
+bash ./test_rccl.sh --quick --devices 1
+bash ./test_rccl.sh --cpu
+```
+
+MSCCL:
+
+```bash
+cd msccl
+bash ./test_msccl.sh                       # CPU reference (GPU skipped unless MSCCL is found)
+MSCCL_HOME=/path/to/msccl bash ./test_msccl.sh   # use a prebuilt MSCCL tree
+bash ./test_msccl.sh --build               # clone and build microsoft/msccl in the container (slow)
+```
+
+## Options
+
+Common to `test_nccl.sh`, `test_rccl.sh` and `test_msccl.sh`:
+
+| Option | Meaning |
+|---|---|
+| `--cpu` | CPU reference only |
+| `--gpu` | GPU collectives only; exits `2` when no GPU is available |
+| `--quick` | one 16 MiB size, 5 iterations |
+| `--devices N` | ranks/devices for the GPU path (default 1) |
+| `--image IMG` | Podman image override |
+| `--trace` | trace mode (see below) |
+| `--build` | MSCCL only: clone and build `microsoft/msccl` |
+
+Environment knobs:
+
+| Variable | Meaning |
+|---|---|
+| `CCL_IMAGE` | container image |
+| `CCL_SIZES_MB` | comma-separated MiB sizes for the sweep |
+| `CCL_ITERS` | timed iterations per size |
+| `CCL_DEVICES` | devices for the GPU path |
+| `CCL_CPU_MAX_MB` | CPU reference payload cap (default 16 MiB) |
+| `CCL_TRACE_DIR` | trace artifact directory (default `./ccl-trace`) |
+| `NVCC` / `NVCC_FLAGS`, `HIPCC` / `HIPCC_FLAGS` | compiler overrides |
+| `MSCCL_HOME`, `MSCCL_BUILD` | MSCCL tree / build switch |
+
+Exit codes: `0` pass, `1` correctness failure, `2` GPU requested but
+unavailable, `3` build or setup failure, `64` bad arguments.
+
+## Trace mode
+
+`--trace` (or `CCL_TRACE=1`) records the dynamic call path of a run:
+
+- **syscall trace** - `strace -f -tt -T` around the test. The default filter is
+  `%process,%network,openat,ioctl,mmap,munmap`; override it with
+  `CCL_STRACE_FILTER` (for example `%process,%network` or `read,write`).
+- **library debug log** - `NCCL_DEBUG=INFO` and
+  `NCCL_DEBUG_SUBSYS=INIT,COLL,NET,GRAPH` for NCCL/RCCL/MSCCL, written to a
+  per-process file. `NCCL_DEBUG_SUBSYS=ALL` is the noisiest useful setting.
+- **stack dumps** - the harness prints a `backtrace()` at every phase boundary,
+  and installs a `SIGUSR1` handler, so `kill -USR1 <pid>` dumps the stack of a
+  stuck collective. Build with `-Wl,--export-dynamic` (the scripts do) for
+  symbol names.
+- **gdb stack dump** - `CCL_GDB=1` attaches gdb after `CCL_GDB_DELAY` seconds
+  (default 2) and writes `thread apply all bt`.
+- **linker trace** - `CCL_TRACE_LIBS=1` adds `LD_DEBUG=libs` to show which
+  `libnccl`/`librccl`/`libmsccl` objects are resolved.
+- **tool install** - `strace`/`gdb` are installed in the ephemeral container on
+  demand (`CCL_TRACE_INSTALL=0` disables that).
+
+Artifacts land in `ccl-trace/<lib>-<timestamp>/`:
+
+```
+run-<label>.log       console output (library log + stack dumps)
+strace-<label>.log    syscall trace
+nccl-<label>.<pid>.log library debug log (when the library is exercised)
+gdb-<label>.log       stack dump (CCL_GDB=1)
+```
+
+`ccl-trace/` is ignored by git. Example:
+
+```bash
+bash ./test_nccl.sh --gpu --trace --quick
+CCL_GDB=1 CCL_TRACE_LIBS=1 bash ./test_nccl.sh --gpu --trace
+```
+
+## Measured results
+
+CPU reference in Podman on the RTX 3060 host (6 OpenMP threads, 16 MiB per
+rank buffer, quick run; figures vary run to run):
+
+| Collective | Size | Threads | Alg. bandwidth | Bus bandwidth | Max error | Result |
+|---|---:|---:|---:|---:|---:|---|
+| all-reduce | 16 MiB | 6 | 2.24 GiB/s | 3.73 GiB/s | 0 | OK |
+
+GPU results inside Podman are not recorded here yet: this host has no NVIDIA
+CDI spec or container toolkit, so the GPU run is skipped inside the container
+(`[ccl] no GPU device is visible`). The GPU code path compiles against NCCL in
+the CUDA image and exits cleanly with code `2`; on a host with GPU passthrough
+configured the same command runs the collectives. RCCL was not exercised here
+(no AMD GPU); its script shares the harness and only differs in compiler and
+image.
+
+## Notes and caveats
+
+- **CPU mode does not test the CCL.** NCCL/RCCL/MSCCL have no CPU collective
+  path; the CPU run is the OpenMP reference in the same harness. A GPU run that
+  cannot see a device fails with code `2` rather than falling back.
+- **Single GPU cannot validate multi-GPU algorithms.** With one rank, MSCCL's
+  algorithm search, NCCL's ring/tree selection and RCCL's fabric transports are
+  not exercised. Use `--devices N` (one process, `ncclCommInitAll`) for a
+  multi-rank smoke test, or launch one process per GPU for realistic transport
+  behavior.
+- **`ncclCommInitAll` in one process** is a bring-up pattern, not a
+  performance model: all ranks share one host thread and stream setup.
+- **All-to-all and send/recv need at least two ranks** and are reported as
+  skipped at world size 1.
+- **The CPU reference allocates one full buffer per thread**, capped at
+  `CCL_CPU_MAX_MB` (16 MiB) to keep memory bounded; larger sizes are skipped.
+- **MSCCL build path.** `--build` clones `microsoft/msccl` and runs `make`; it
+  was not exercised on this host. A prebuilt tree via `MSCCL_HOME` avoids the
+  build, and the script searches it for `nccl.h` and `libmsccl.so`.
+- **Images are large.** The CUDA devel image is several GB and the ROCm devel
+  image more; Podman pulls them on first use.
+- The container's `/tmp` is ephemeral; builds happen there, while trace logs are
+  written under the mounted repo so they survive the run.

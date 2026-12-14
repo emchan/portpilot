@@ -35,6 +35,8 @@ All scripts are AI-generated and provided "as is" - review them before running w
 | `vulkan/` | Vulkan: capability check, memory tests and a WSL2 Dozen (dzn) setup helper (see `vulkan/README.md`) |
 | `cuda/` | NVIDIA CUDA: installer, health check, memory tests, VRAM oversubscription probe and GEMM compute sweep (see `cuda/README.md`) |
 | `pingpongtest/` | Host<->device migration ping-pong for CUDA, HIP, Vulkan and SYCL (see `pingpongtest/README.md`) |
+| `msccl/` | MSCCL collective test (see `CCL.md`) |
+| `CCL.md` | Collective-communication tests for NCCL, RCCL and MSCCL in Podman, with CPU and single-GPU modes |
 | `test_compare.py` | Detects the GPU vendor, runs the matching memory/ping-pong/compute testers and records results in `memory-results.csv` / `pingpong-results.csv` / `compute-results.csv` |
 
 ## Quick start

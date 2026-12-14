@@ -1,3 +1,4 @@
 *.pyc
 __pycache__
 install_rocm.log
+ccl-trace/

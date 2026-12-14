@@ -1,0 +1,33 @@
+[ccl-trace] trace enabled (send SIGUSR1 to dump a stack)
+[ccl-trace] --- stack: main ---
+/tmp/ccl-build.NYzXYc/ccl_collectives(+0xb6b1)[0x6529708d16b1]
+/tmp/ccl-build.NYzXYc/ccl_collectives(main+0x5d2)[0x6529708cf102]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x719cc753a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x719cc753a28b]
+/tmp/ccl-build.NYzXYc/ccl_collectives(_start+0x25)[0x6529708d1425]
+[ccl-trace] mode=cpu sizes=1 iters=5
+[ccl-trace] --- stack: phase ---
+/tmp/ccl-build.NYzXYc/ccl_collectives(+0xb6b1)[0x6529708d16b1]
+/tmp/ccl-build.NYzXYc/ccl_collectives(main+0xbfd)[0x6529708cf72d]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x719cc753a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x719cc753a28b]
+/tmp/ccl-build.NYzXYc/ccl_collectives(_start+0x25)[0x6529708d1425]
+[ccl-trace] cpu fill: 16 MiB, 6 threads
+[ccl-trace] --- stack: phase ---
+/tmp/ccl-build.NYzXYc/ccl_collectives(+0xb6b1)[0x6529708d16b1]
+/tmp/ccl-build.NYzXYc/ccl_collectives(main+0xbb6)[0x6529708cf6e6]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x719cc753a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x719cc753a28b]
+/tmp/ccl-build.NYzXYc/ccl_collectives(_start+0x25)[0x6529708d1425]
+[ccl-trace] cpu all-reduce: 16 MiB
+[ccl-trace] --- stack: phase ---
+/tmp/ccl-build.NYzXYc/ccl_collectives(+0xb6b1)[0x6529708d16b1]
+/tmp/ccl-build.NYzXYc/ccl_collectives(main+0xb91)[0x6529708cf6c1]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x719cc753a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x719cc753a28b]
+/tmp/ccl-build.NYzXYc/ccl_collectives(_start+0x25)[0x6529708d1425]
+[ccl] library=cpu mode=cpu threads=6 iters=5
+collective       size_MiB      iters    algbw_GiB/s    busbw_GiB/s      max_err result
+allreduce              16          5          2.763          4.604    0.000e+00 OK
+
+[ccl] CPU reference: 6 thread(s) acting as ranks, all checks passed
