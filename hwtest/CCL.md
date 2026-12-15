@@ -310,6 +310,12 @@ only differs in compiler and image.
   not exercised. Use `--devices N` (one process, `ncclCommInitAll`) for a
   multi-rank smoke test, or launch one process per GPU for realistic transport
   behavior.
+- **Multiple ranks cannot share one GPU.** NCCL compares PCI bus IDs and rejects
+  duplicate devices (`Duplicate GPU detected ... both on CUDA device ...`,
+  `ncclInvalidUsage`). There is no `NCCL_*` override for it, and MPS does not
+  change the bus ID. Multi-rank needs multiple GPUs (or MIG, which GeForce cards
+  do not support). Verified on the RTX 3060 with both `ncclCommInitAll` and two
+  separate `ncclCommInitRank` processes.
 - **`ncclCommInitAll` in one process** is a bring-up pattern, not a
   performance model: all ranks share one host thread and stream setup.
 - **All-to-all and send/recv need at least two ranks** and are reported as
