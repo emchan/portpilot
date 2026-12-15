@@ -101,7 +101,42 @@ cd rocm
 bash ./test_rccl.sh
 bash ./test_rccl.sh --quick --devices 1
 bash ./test_rccl.sh --cpu
+bash ./test_rccl.sh --gpu --quick
 ```
+
+RCCL container notes:
+
+- The `rocm/dev-ubuntu-24.04:latest` image ships `librccl.so` but not the
+  `rccl.h` header or versioned dev package (`amdrocm-rccl-dev10.2`) by default.
+- `test_rccl.sh` detects `/opt/rocm/include/rccl/rccl.h` and
+  `/opt/rocm/lib/librccl.so`; if missing and running as root it installs
+  `amdrocm-rccl-dev*` via `apt-get` (the ROCm repos use version-suffixed names,
+  not the bare `rccl`/`rccl-dev` used by NCCL).
+- GPU passthrough needs `--device /dev/kfd --device /dev/dri` plus
+  `--group-add keep-groups` (rootless Podman) so the container sees the host
+  `video`/`render` groups.
+- iGPU systems (for example an AMD Radeon 780M) expose one GPU device, so
+  `--devices N` with `N > 1` reports `requested N device(s), 1 visible, using 1`.
+  Single-rank all-reduce/broadcast/allgather/reduce-scatter pass; all-to-all and
+  send/recv are skipped (they need >= 2 ranks).
+
+## Measured results
+
+RCCL in `rocm/dev-ubuntu-24.04:latest` on an AMD Radeon 780M (gfx1103) iGPU
+inside Podman (16 MiB, quick run; figures vary run to run):
+
+| Collective | Size | Ranks | Alg. bandwidth | Max error | Result |
+|---|---:|---:|---:|---:|---|
+| all-reduce | 16 MiB | 1 | ~32 GiB/s | 0 | OK |
+| broadcast | 16 MiB | 1 | - | 0 | OK |
+| all-gather | 16 MiB | 1 | - | 0 | OK |
+| reduce-scatter | 16 MiB | 1 | - | 0 | OK |
+| alltoall | 16 MiB | 1 | - | - | SKIP (needs >= 2 ranks) |
+| send/recv | 16 MiB | 1 | - | - | SKIP (needs >= 2 ranks) |
+
+The default `--devices` for `test_rccl.sh` is 8, overridable with `--devices N`
+or `CCL_DEVICES=N`.
+
 
 MSCCL:
 

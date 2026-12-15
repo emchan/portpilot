@@ -45,7 +45,7 @@ usage() {
 image="${CCL_IMAGE:-docker.io/rocm/dev-ubuntu-24.04:latest}"
 mode=auto
 quick=0
-devices="${CCL_DEVICES:-1}"
+devices="${CCL_DEVICES:-8}"
 orig_args=("$@")
 
 while (($#)); do
@@ -96,23 +96,40 @@ hipcc_flags=()
 
 have_cmd "$hipcc" || ccl_die "hipcc not found in the container ($image)"
 
+# Detect RCCL headers and library. The ROCm container images ship the headers
+# under /opt/rocm/include/rccl/rccl.h and the library under /opt/rocm/lib.
+# If either is missing and we have root + apt-get, install the versioned dev
+# package (named "amdrocm-rccl-dev<ver>" in the ROCm repos, hence the glob).
 rccl_header=0
 [[ -e /opt/rocm/include/rccl/rccl.h || -e /opt/rocm/include/rccl.h ]] && rccl_header=1
 rccl_lib=0
 ldconfig -p 2>/dev/null | grep -q 'librccl\.so' && rccl_lib=1
-if (( ! rccl_header || ! rccl_lib )) && [[ "$(id -u)" == 0 ]] && have_cmd apt-get; then
-  ccl_warn "RCCL development files not found; trying: apt-get install -y rccl rccl-dev"
-  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rccl rccl-dev || true
-  [[ -e /opt/rocm/include/rccl/rccl.h || -e /opt/rocm/include/rccl.h ]] && rccl_header=1
+[[ -e /opt/rocm/lib/librccl.so ]] && rccl_lib=1
+
+if { (( ! rccl_header )) || (( ! rccl_lib )); } && [[ "$(id -u)" == 0 ]] && have_cmd apt-get; then
+  ccl_warn "RCCL headers/library missing; trying: apt-get install -y 'amdrocm-rccl-dev*'"
+  apt-get update -qq >/dev/null 2>&1 || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq 'amdrocm-rccl-dev*' >/dev/null 2>&1 || true
   ldconfig -p 2>/dev/null | grep -q 'librccl\.so' && rccl_lib=1
+  [[ -e /opt/rocm/lib/librccl.so ]] && rccl_lib=1
+  [[ -e /opt/rocm/include/rccl/rccl.h || -e /opt/rocm/include/rccl.h ]] && rccl_header=1
 fi
 
 if (( rccl_header && rccl_lib )); then
   ccl_log "building the RCCL test"
-  "$hipcc" -O3 -DUSE_CCL -DUSE_RCCL -DCCL_TRACE_STACKS -Wl,--export-dynamic \
-    -I/opt/rocm/include -L/opt/rocm/lib \
-    "${hipcc_flags[@]+"${hipcc_flags[@]}"}" \
-    -o "$bin" "$src" -lrccl -lm || ccl_die "RCCL test build failed"
+  if [[ "$mode" != gpu ]]; then
+    # CPU path: pure OpenMP reference, no CCL library needed.
+    gcc -O3 -fopenmp -DCCL_TRACE_STACKS -Wl,--export-dynamic \
+      -o "$bin" "$src" -lm || ccl_die "RCCL test build failed"
+  else
+    # GPU path: use both USE_CCL and USE_RCCL. The source is compiled as plain
+    # C (-x c), so hipcc does not auto-define __HIP_PLATFORM_AMD__; the HIP
+    # headers pulled in by rccl.h require it explicitly.
+    "$hipcc" -O3 -DUSE_CCL -DUSE_RCCL -D__HIP_PLATFORM_AMD__ -DCCL_TRACE_STACKS -Wl,--export-dynamic \
+      -I/opt/rocm/include -L/opt/rocm/lib \
+      "${hipcc_flags[@]+"${hipcc_flags[@]}"}" \
+      -o "$bin" "$src" -lrccl -lm || ccl_die "RCCL test build failed"
+  fi
 else
   ccl_warn "RCCL headers/library not found in the image; building the CPU-only reference"
   have_cmd gcc || ccl_die "gcc not found in the container"

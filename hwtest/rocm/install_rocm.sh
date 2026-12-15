@@ -723,28 +723,38 @@ add_rocm_repo() {
   log "Downloading: ${amdgpu_deb}"
   tmp_deb="/tmp/amdgpu-install_latest_noble.deb"
   curl -fsSL -o "${tmp_deb}" "${noble_dir}/${amdgpu_deb}"
+
+  # The amdgpu-install package ships the AMDGPU/ROCm apt repo lists and keyring
+  # (conffiles at /etc/apt/sources.list.d/amdgpu.list, /etc/apt/sources.list.d/rocm.list,
+  # /etc/apt/keyrings/amdgpu.gpg). Install it (reinstall preserves existing conffiles
+  # unless they were manually removed).
+  log "Installing amdgpu-install package (this also ensures AMD repo configs exist)..."
   apt-get install -y "${tmp_deb}"
 
-  # A previous purge (or manual cleanup) may have removed the AMDGPU/ROCm apt
-  # repo lists and keyring that the amdgpu-install package ships. Without them
-  # apt cannot find any amdrocm/rocm packages, so restore missing conffiles.
-  if [[ ! -f /etc/apt/sources.list.d/amdgpu.list || ! -f /etc/apt/sources.list.d/rocm.list || ! -f /etc/apt/keyrings/amdgpu.gpg ]]; then
-    warn "AMDGPU apt repo configuration is incomplete (missing amdgpu.list/rocm.list/amdgpu.gpg); restoring from the amdgpu-install package..."
-    apt-get install --reinstall -y "${tmp_deb}" || true
-    # apt/dpkg keep a conffile that was deleted as "removed by user" on a plain
-    # reinstall; --force-confmiss explicitly restores missing conffiles.
-    if [[ ! -f /etc/apt/sources.list.d/amdgpu.list || ! -f /etc/apt/sources.list.d/rocm.list || ! -f /etc/apt/keyrings/amdgpu.gpg ]]; then
-      dpkg -i --force-confmiss "${tmp_deb}" \
-        || warn "Could not restore the AMDGPU repo configuration; ROCm package installation may fail."
-    fi
+  # Verify the repo configuration is present after install/reinstall.
+  # If anything is still missing, warn but continue — the host may already have
+  # the configs (e.g. from a prior ROCm install).
+  local repos_ok=1
+  if [[ ! -f /etc/apt/sources.list.d/amdgpu.list ]]; then
+    warn "AMDGPU list missing (/etc/apt/sources.list.d/amdgpu.list); repo may not work."
+    repos_ok=0
   fi
-  rm -f "${tmp_deb}"
-  apt-get update || warn "apt-get update reported an error after (re)configuring the AMDGPU repositories."
-  if [[ -f /etc/apt/sources.list.d/amdgpu.list && -f /etc/apt/sources.list.d/rocm.list ]]; then
-    log "AMDGPU/ROCm apt repositories configured."
+  if [[ ! -f /etc/apt/sources.list.d/rocm.list ]]; then
+    warn "ROCm list missing (/etc/apt/sources.list.d/rocm.list); repo may not work."
+    repos_ok=0
+  fi
+  if [[ ! -f /etc/apt/keyrings/amdgpu.gpg ]]; then
+    warn "AMDGPU keyring missing (/etc/apt/keyrings/amdgpu.gpg); repo may not work."
+    repos_ok=0
+  fi
+  if [[ "${repos_ok}" -eq 1 ]]; then
+    log "AMDGPU/ROCm apt repositories are configured."
   else
-    warn "AMDGPU/ROCm apt repositories are still missing; amdgpu-install will likely fail."
+    warn "AMDGPU/ROCm repo configuration incomplete, but continuing anyway."
   fi
+
+  rm -f "${tmp_deb}"
+  apt-get update || warn "apt-get update reported an error after configuring AMDGPU repositories."
 
   log "Adding ROCm repositories (amdgpu-install --usecase=rocm) ..."
 
@@ -759,24 +769,20 @@ add_rocm_repo() {
     if ! apt-cache show "amdrocm-${gfx_target}" >/dev/null 2>&1; then
       warn "amdrocm-${gfx_target} is not published by the configured repositories; using the generic ROCm package set instead."
     else
-      local use_gfx_override=1
+      # Determine gfx override: respect GFX_OVERRIDE env var, default to auto for APU/iGPU
+      local use_gfx_override=0
       case "${GFX_OVERRIDE:-}" in
         y|yes|1|true) use_gfx_override=1 ;;
         n|no|0|false) use_gfx_override=0 ;;
-        *)
-          if stdin_is_tty; then
-            read -r -p "AMD APU/iGPU detected. Install with the ${gfx_target} override (amdgpu-install --gfxversion=${gfx_target}) instead of generic ROCm packages? [Y/n] " ans
-            case "${ans,,}" in
-              n|no) use_gfx_override=0 ;;
-            esac
-          fi
+        *)  # auto mode: continue with generic unless user sets GFX_OVERRIDE=yes
+          use_gfx_override=0
           ;;
       esac
       if [[ "${use_gfx_override}" -eq 1 ]]; then
         warn "Using --gfxversion=${gfx_target} for ROCm packages (set GFX_OVERRIDE=no to disable)."
         gfx_args=(--gfxversion="${gfx_target}")
       else
-        warn "Using generic ROCm packages (gfx override disabled)."
+        warn "Using generic ROCm packages (gfx override disabled, as requested or by default)."
       fi
     fi
   fi
@@ -867,6 +873,13 @@ install_rocm_packages() {
       warn "Some packages may not exist with this setup. Trying minimal set: rocm-hip-runtime rocm-opencl-runtime rocm-smi-lib..."
       apt-get install -y rocm-hip-runtime rocm-opencl-runtime rocm-smi-lib || true
     }
+  # Install developer tools metapackage (provides roccl.h headers, profiling tools, etc.)
+  if apt-cache show "amdrocm-developer-tools" >/dev/null 2>&1; then
+    log "Installing amdrocm-developer-tools (ROCm development tools metapackage)..."
+    apt-get install -y amdrocm-developer-tools || warn "Failed to install amdrocm-developer-tools; some headers/tools may be missing."
+  else
+    warn "amdrocm-developer-tools not found in APT repositories; skipping."
+  fi
 }
 
 check_bios_bar_warnings() {
@@ -903,13 +916,54 @@ check_bios_bar_warnings() {
 
 configure_user_groups() {
   local target_user="${SUDO_USER:-${USER:-}}"
+  # Determine the actual non-root user who invoked the script
   if [[ -z "${target_user}" || "${target_user}" == "root" ]]; then
-    warn "Could not determine a non-root target user (SUDO_USER/USER). Skipping group add."
-    warn "Manually add your user to groups: sudo usermod -aG video,render <username>"
+    # Try to find the first non-root user
+    target_user=""
+    for candidate in "${SUDO_USER:-}" "${USER:-}" $(awk -F':' '$3 >= 1000 {print $1}' /etc/passwd 2>/dev/null | head -5); do
+      if [[ -n "${candidate}" && "${candidate}" != "root" && "${candidate}" != "${target_user}" ]]; then
+        target_user="${candidate}"
+        break
+      fi
+    done
+    if [[ -z "${target_user}" ]]; then
+      warn "Could not determine a non-root target user (SUDO_USER/USER). Skipping group add."
+      warn "Manually add your user to groups: sudo usermod -aG video,render <username>"
+      return 0
+    fi
+  fi
+  # Check if the user exists
+  if ! id -u "${target_user}" >/dev/null 2>&1; then
+    warn "User '${target_user}' does not exist. Skipping group add."
+    warn "Manually add your user to groups: sudo usermod -aG video,render ${target_user}"
     return 0
   fi
-  log "Adding user '${target_user}' to groups: video, render ..."
-  usermod -aG video,render "${target_user}" || warn "Failed to add groups (maybe already set)."
+  # Check current group membership
+  current_groups="$(id -Gn "${target_user}" 2>/dev/null || echo "")"
+  needed_groups="video render"
+  missing_groups=()
+  for g in ${needed_groups}; do
+    if ! echo "${current_groups}" | grep -qw "${g}"; then
+      missing_groups+=("${g}")
+    fi
+  done
+  if [[ ${#missing_groups[@]} -eq 0 ]]; then
+    log "User '${target_user}' is already a member of: ${needed_groups}."
+    return 0
+  fi
+  log "Adding user '${target_user}' to groups: ${missing_groups[*]} ..."
+  # usermod -aG adds groups without removing existing ones
+  local add_cmd="usermod -aG ${missing_groups[*]} ${target_user}"
+  if ${add_cmd} 2>/dev/null; then
+    log "Successfully added user '${target_user}' to groups: ${missing_groups[*]}."
+    # Verify the groups were added
+    new_groups="$(id -Gn "${target_user}" 2>/dev/null || echo "")"
+    log "User '${target_user}' new group membership: ${new_groups}"
+  else
+    warn "Failed to add groups for '${target_user}'."
+    warn "You may need to run: sudo usermod -aG video,render ${target_user}"
+    warn "And then log out and log back in (or reboot) for the changes to take effect."
+  fi
 }
 
 print_post_steps() {
