@@ -41,7 +41,7 @@ else
 fi
 
 # Give NM a moment to connect
-for i in $(seq 1 20); do
+for _ in $(seq 1 20); do
   if is_online; then
     log "network connected"
     exit 0

@@ -1,0 +1,10 @@
+[Unit]
+Description=Disable zswap (PortablePilot)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'test -e /sys/module/zswap/parameters/enabled && echo 0 > /sys/module/zswap/parameters/enabled || true'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

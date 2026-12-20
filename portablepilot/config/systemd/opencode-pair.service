@@ -1,15 +1,23 @@
 [Unit]
 Description=OpenCode remote pair (PortablePilot)
-After=opencode-serve.service network-online.target
-Wants=opencode-serve.service
+# The TUI (tty auto-login) owns the shared OpenCode service; pair attaches to it.
+# Retry loop: DNS/resolved may not be ready on first attempt at early boot.
+After=network-online.target persist-mount.service systemd-resolved.service fix-resolv.service
+Wants=network-online.target systemd-resolved.service
 
 [Service]
 Type=oneshot
 User=opencode
 Group=opencode
 WorkingDirectory=/home/opencode
-# --yes required for non-interactive first-time remote acceptance
-ExecStart=/bin/sh -c '/usr/local/bin/opencode pair --remote --yes | tee /persist/opencode-pair.txt'
+# --yes required for non-interactive first-time remote acceptance.
+# Retries up to 10x (5s apart) since early-boot DNS can transiently fail (EAI_AGAIN).
+ExecStartPre=/bin/mkdir -p /persist
+ExecStart=/bin/sh -c 'i=0; while [ "$i" -lt 10 ]; do if /usr/local/bin/opencode pair --remote --yes; then exit 0; fi; i=$((i+1)); sleep 5; done; exit 1'
+StandardOutput=append:/persist/opencode-pair.txt
+StandardError=journal
+# tunnel setup can take a minute; retry loop may run longer than the default90s
+TimeoutStartSec=0
 RemainAfterExit=yes
 Environment=HOME=/home/opencode
 Environment=XDG_CONFIG_HOME=/home/opencode/.config

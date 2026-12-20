@@ -1,0 +1,13 @@
+[Unit]
+Description=Show OpenCode pairing link (QR) on tty1
+After=getty.target opencode-pair.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/portablepilot-show-link
+StandardInput=null
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

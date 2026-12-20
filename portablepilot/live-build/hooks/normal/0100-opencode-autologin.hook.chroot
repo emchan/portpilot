@@ -1,0 +1,26 @@
+#!/bin/sh
+# PortablePilot: build-time provisioning (run inside the chroot).
+# Staged files come from config/includes.chroot (see run.sh configure_lb):
+#   - /usr/local/bin/portablepilot-opencode-autologin  (scripts/opencode-autologin.sh)
+#   - /usr/local/bin/portablepilot-firstboot, -network-bootstrap, -setup-gpu, -llm-server
+#   - /etc/systemd/system/*.service, /etc/udev/rules.d, /etc/nftables, /etc/opencode
+#   - overlay/ (profile.d + portablepilot-llm-server)
+set -e
+
+# Creates the opencode user, installs the OpenCode binary (downloads from
+# opencode.ai in the chroot), sets up tty auto-login + profile autostart.
+# Also enables getty@tty3 (autologin) and zswap-off via systemctl --root=.
+/usr/local/bin/portablepilot-opencode-autologin --provision
+
+# Package ships "unmanaged-devices=*,except:type:wifi,..." which makes every
+# ethernet interface unmanaged (no DHCP ever happens on the live image).
+rm -f /usr/lib/NetworkManager/conf.d/10-globally-managed-devices.conf
+
+# Enable boot units that declare WantedBy in their [Install] section.
+for u in persist-mount gpu-setup network-bootstrap llm-server opencode-pair; do
+  if [ -f "/etc/systemd/system/${u}.service" ]; then
+    systemctl --root=/ enable "${u}.service"
+  fi
+done
+
+exit 0

@@ -28,12 +28,17 @@ devices are mounted.
 2. `gpu-setup.service` – detect GPU (PCI vendor) and install/load appropriate driver.
 3. `network-bootstrap.service` – check connectivity; if offline, launch `nmtui` on tty1.
 4. `llm-server.service` – run `llama-server` as `opencode`, serving the GGUF on `127.0.0.1:8080`.
-5. `opencode-serve.service` – run `opencode serve` as `opencode` (foreground, systemd-managed).
-6. `opencode-pair.service` (oneshot/helper) – run `opencode pair --remote --yes` to mint/display
-   the remote link; output captured to `/persist/opencode-pair.txt` and console.
+5. `getty@tty3` auto-login – log in as `opencode`; `~/.profile` (and
+   `/etc/profile.d/zz-portablepilot-opencode.sh`) execs the OpenCode TUI, which starts the
+   single shared OpenCode service (TUI-owned).
+6. `opencode-pair.service` (oneshot/helper) – run `opencode pair --remote --yes` against that
+   same shared service to mint/display the remote link; output captured to
+   `/persist/opencode-pair.txt` and console.
+7. `zswap-off.service` – explicitly disables zswap on the appliance. The ISO also ships
+   `opencode` with sudo and the default password `opencode`, and keeps sshd disabled.
 
-> Note: confirm in the pinned opencode build whether `pair` is one-shot or long-running and
-> adjust the unit accordingly. `opencode serve` is the long-running daemon.
+> Note: there is intentionally no separate `opencode serve` unit; a second server for the
+> same user causes port/config conflicts. Keep pair one-shot and re-run it if links expire.
 
 ## GPU detection
 - `lspci -Dnnd ::03xx` vendor IDs: Intel `8086`, AMD `1002`, NVIDIA `10de`.

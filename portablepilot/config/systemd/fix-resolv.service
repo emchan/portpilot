@@ -1,0 +1,14 @@
+[Unit]
+Description=Point /etc/resolv.conf at systemd-resolved stub (live images)
+# live-build leaves an empty regular /etc/resolv.conf in the image, which
+# breaks DNS (getaddrinfo EAI_AGAIN) even though resolved is running.
+After=systemd-resolved.service
+Before=network-online.target opencode-pair.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '[ -L /etc/resolv.conf ] || ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

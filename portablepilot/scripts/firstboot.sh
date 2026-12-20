@@ -53,7 +53,7 @@ log "boot disk: $BOOT_DISK"
 
 # Find persist partition by label, but ONLY if it is on the boot disk.
 PERSIST_DEV=""
-while read -r name label pk tran; do
+while read -r name label pk _; do
   [ "$label" = "$PERSIST_LABEL" ] || continue
   if [ "/dev/$pk" = "$BOOT_DISK" ]; then
     PERSIST_DEV="/dev/$name"

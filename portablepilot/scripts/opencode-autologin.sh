@@ -4,7 +4,7 @@ set -euo pipefail
 # PortablePilot OpenCode auto-login setup:
 # - creates the "opencode" user (idempotent)
 # - installs a fresh copy of OpenCode v2
-# - auto-logs in as "opencode" on tty1 at boot (systemd getty override)
+# - auto-logs in as "opencode" on tty3 at boot (systemd getty override)
 # - starts "opencode" from the login shell
 # - pairs the local OpenCode server for remote access (opencode pair --remote)
 #
@@ -13,7 +13,7 @@ set -euo pipefail
 
 LOG_TAG="portablepilot-autologin"
 AUTOLOGIN_USER="opencode"
-TTY_NAME="tty1"
+TTY_NAME="tty3"
 AUTOLOGIN_HOME="/home/${AUTOLOGIN_USER}"
 
 log() { echo "[$LOG_TAG] $*" >&2; logger -t "$LOG_TAG" -- "$*" || true; }
@@ -31,7 +31,9 @@ remote access.
   -p, --purge purge an existing "$AUTOLOGIN_USER" user first
   -s, --sudo  grant "$AUTOLOGIN_USER" sudo permissions
       --ssh   install and enable openssh-server without asking
-      --tty <name>  auto-login tty (default: tty1, auto-picks if a display manager uses it)
+      --tty <name>  auto-login tty (default: tty3, auto-picks if a display manager uses it)
+      --provision  build-time setup only (user, OpenCode binary, auto-login);
+                   skips password, sudo, SSH, zswap and pairing; implies --yes
   -h, --help  show this help
 
 Set OPENCODE_PASSWORD to assign a password without an interactive prompt.
@@ -42,6 +44,7 @@ ASSUME_YES=0
 PURGE_USER=0
 GRANT_SUDO=0
 INSTALL_SSH=0
+PROVISION_ONLY=0
 TTY_EXPLICIT=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -49,6 +52,7 @@ while [ $# -gt 0 ]; do
     -p|--purge) PURGE_USER=1 ;;
     -s|--sudo) GRANT_SUDO=1 ;;
     --ssh) INSTALL_SSH=1 ;;
+    --provision) PROVISION_ONLY=1; ASSUME_YES=1 ;;
     --tty)
       [ $# -ge 2 ] || { usage; exit 1; }
       TTY_NAME="$2"; TTY_EXPLICIT=1; shift
@@ -79,8 +83,8 @@ as_opencode() {
 }
 
 # ------------------------------------------------------------------ confirm
-# Display managers (sddm, gdm, ...) conflict with getty@tty1, so fall back to
-# another VT unless the tty was chosen explicitly.
+# Display managers (sddm, gdm, ...) can conflict with the getty on the VT they
+# reserve, so fall back to another VT unless the tty was chosen explicitly.
 resolve_tty() {
   [ "$TTY_EXPLICIT" -eq 1 ] && return 0
   local conflicts n
@@ -139,13 +143,10 @@ is_mountpoint() {
 }
 
 purge_user() {
-  local unit
   log "purging user $AUTOLOGIN_USER"
 
   # Stop things that may hold the user's home or processes.
-  for unit in opencode-serve.service opencode-pair.service; do
-    systemctl stop "$unit" 2>/dev/null || true
-  done
+  systemctl stop opencode-pair.service 2>/dev/null || true
   if command -v loginctl >/dev/null 2>&1; then
     loginctl terminate-user "$AUTOLOGIN_USER" 2>/dev/null || true
     loginctl disable-linger "$AUTOLOGIN_USER" 2>/dev/null || true
@@ -163,15 +164,20 @@ purge_user() {
 }
 
 create_user() {
-  local answer="n"
+  local answer="n" uid_args=()
 
   if ! id "$AUTOLOGIN_USER" >/dev/null 2>&1; then
+    # firstboot.chown's the persisted home to 1000:1000, so keep the uid stable.
+    [ "$PROVISION_ONLY" -eq 1 ] && uid_args=(--uid 1000)
     log "creating user $AUTOLOGIN_USER"
-    useradd --create-home --shell /bin/bash --comment "OpenCode" "$AUTOLOGIN_USER"
+    useradd "${uid_args[@]}" --create-home --shell /bin/bash --comment "OpenCode" "$AUTOLOGIN_USER"
     return 0
   fi
 
   log "user $AUTOLOGIN_USER already exists"
+  if [ "$PROVISION_ONLY" -eq 1 ] && [ "$(id -u "$AUTOLOGIN_USER")" -ne 1000 ]; then
+    log "WARNING: $AUTOLOGIN_USER has uid $(id -u "$AUTOLOGIN_USER"), but the persisted home expects 1000"
+  fi
   if [ "$PURGE_USER" -eq 1 ]; then
     answer="y"
   elif [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
@@ -188,7 +194,7 @@ create_user() {
     [yY]|[yY][eE][sS])
       purge_user
       log "recreating user $AUTOLOGIN_USER"
-      useradd --create-home --shell /bin/bash --comment "OpenCode" "$AUTOLOGIN_USER"
+      useradd "${uid_args[@]}" --create-home --shell /bin/bash --comment "OpenCode" "$AUTOLOGIN_USER"
       ;;
     *) log "keeping existing user $AUTOLOGIN_USER" ;;
   esac
@@ -289,10 +295,30 @@ setup_ssh() {
   log "openssh-server installed and enabled ($unit)"
 }
 
+disable_sshd() {
+  local unit
+  for unit in ssh.service sshd.service ssh.socket; do
+    systemctl --root=/ disable "$unit" >/dev/null 2>&1 || true
+  done
+  log "disabled sshd"
+}
+
 create_user
-set_user_password
-grant_sudo
-setup_ssh
+if [ "$PROVISION_ONLY" -eq 1 ]; then
+  # ISO defaults: known password, sudo, no sshd.
+  if [ -z "${OPENCODE_PASSWORD:-}" ]; then
+    OPENCODE_PASSWORD="opencode"
+    log "WARNING: using the default password for $AUTOLOGIN_USER"
+  fi
+  set_user_password
+  GRANT_SUDO=1
+  grant_sudo
+  disable_sshd
+else
+  set_user_password
+  grant_sudo
+  setup_ssh
+fi
 
 install -d -m 0755 "$AUTOLOGIN_HOME"
 if [ "$(stat -c %u "$AUTOLOGIN_HOME")" != "$(id -u "$AUTOLOGIN_USER")" ]; then
@@ -308,6 +334,32 @@ OPENCODE_INSTALL_DIR="$AUTOLOGIN_HOME/.opencode/bin"
 OPENCODE_RUN="/usr/local/bin/opencode"
 
 install_opencode() {
+  local tmp_home version
+
+  # Build-time provisioning bakes the binary straight into /usr/local/bin.
+  if [ "$PROVISION_ONLY" -eq 1 ]; then
+    install -d -m 0755 /usr/local/bin
+    if [ -n "${OPENCODE_BIN:-}" ]; then
+      [ -x "$OPENCODE_BIN" ] || die "OPENCODE_BIN is not executable: $OPENCODE_BIN"
+      log "installing OpenCode from OPENCODE_BIN=$OPENCODE_BIN"
+      install -m 0755 "$OPENCODE_BIN" "$OPENCODE_RUN"
+    else
+      command -v curl >/dev/null 2>&1 || die "curl is required to install OpenCode"
+      command -v tar >/dev/null 2>&1 || die "tar is required to install OpenCode"
+      tmp_home="$(mktemp -d)"
+      log "installing a fresh OpenCode v2 into $OPENCODE_RUN"
+      if ! HOME="$tmp_home" bash -c 'set -o pipefail; curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path'; then
+        rm -rf "$tmp_home"
+        die "OpenCode v2 install failed (set OPENCODE_BIN=/path/to/opencode to use a local binary)"
+      fi
+      install -m 0755 "$tmp_home/.opencode/bin/opencode" "$OPENCODE_RUN"
+      rm -rf "$tmp_home"
+    fi
+    version="$("$OPENCODE_RUN" --version 2>/dev/null || true)"
+    log "OpenCode ready: ${version:-unknown version}"
+    return 0
+  fi
+
   if [ -n "${OPENCODE_BIN:-}" ]; then
     [ -x "$OPENCODE_BIN" ] || die "OPENCODE_BIN is not executable: $OPENCODE_BIN"
     log "installing OpenCode from OPENCODE_BIN=$OPENCODE_BIN"
@@ -325,7 +377,6 @@ install_opencode() {
   install -d -m 0755 /usr/local/bin
   ln -sfn "$OPENCODE_INSTALL_DIR/opencode" "$OPENCODE_RUN"
 
-  local version
   version="$(as_opencode "$OPENCODE_RUN" --version)"
   log "OpenCode ready: ${version:-unknown version}"
 }
@@ -345,9 +396,18 @@ ExecStart=
 ExecStart=-${AGETTY_BIN} --autologin ${AUTOLOGIN_USER} --noclear %I \$TERM
 EOF
 
-systemctl daemon-reload
-systemctl enable "getty@${TTY_NAME}.service" >/dev/null
-log "configured auto-login for $AUTOLOGIN_USER on /dev/$TTY_NAME (effective on next boot)"
+if [ "$PROVISION_ONLY" -eq 1 ]; then
+  # Offline enable works in a chroot; daemon-reload does not.
+  systemctl --root=/ enable "getty@${TTY_NAME}.service" >/dev/null 2>&1 || \
+    log "WARNING: could not enable getty@${TTY_NAME}.service"
+  systemctl --root=/ enable zswap-off.service >/dev/null 2>&1 || \
+    log "WARNING: could not enable zswap-off.service"
+  log "enabled auto-login for $AUTOLOGIN_USER on /dev/$TTY_NAME (zswap off)"
+else
+  systemctl daemon-reload
+  systemctl enable "getty@${TTY_NAME}.service" >/dev/null
+  log "configured auto-login for $AUTOLOGIN_USER on /dev/$TTY_NAME (effective on next boot)"
+fi
 
 # --------------------------------------------------- start OpenCode at login
 # Use the first file bash actually reads for a login shell.
@@ -374,6 +434,25 @@ fi
 # portablepilot: end
 EOF
 chown "$AUTOLOGIN_USER:" "$PROFILE"
+
+# Also install a system-wide autostart: at boot the persisted home is
+# bind-mounted over /home/opencode, hiding the per-user snippet above.
+install -d -m 0755 /etc/profile.d
+cat > /etc/profile.d/zz-portablepilot-opencode.sh <<'EOF'
+# portablepilot: start opencode for the auto-login user
+if [ "$(id -un 2>/dev/null)" = "opencode" ] && [ -z "${OPENCODE_STARTED:-}" ] && [ -t 0 ] && [ -t 1 ]; then
+  export OPENCODE_STARTED=1
+  if command -v opencode >/dev/null 2>&1; then
+    exec opencode
+  fi
+fi
+EOF
+chmod 0644 /etc/profile.d/zz-portablepilot-opencode.sh
+
+if [ "$PROVISION_ONLY" -eq 1 ]; then
+  log "provisioning complete (build-time mode)"
+  exit 0
+fi
 
 # ------------------------------------------------------------------- zswap
 # /zswap is the swap backing file; zswap compresses pages on their way to it.
