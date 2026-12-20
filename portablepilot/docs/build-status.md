@@ -156,3 +156,18 @@ changed: binary_syslinux / binary_iso / binary_checksums)
   add `StandardInput`/service-isolation for pair.
 - QEMU test requirements: `-cpu host` (Bun needs SSE4.2), no OPENCODE_PERSIST
   partition (persist-mount fails = expected).
+
+## run.sh auto-boot UX (2026-12-20 final)
+`./run.sh` now boots the ISO end-to-end with zero interaction:
+- isolinux menu `timeout 50` (auto-boots after5s; sed in configure_lb)
+- `show-pair-link.service` starts `After=getty.target` (pairing page replaces
+  the login prompt immediately instead of waiting for opencode-pair)
+- display script: qrencode ANSIUTF8 rendered via temp file (qrencode emits
+ 0 bytes when stdout is a tty), triple screen clear, **footer title line**
+  (top-of-screen title can scroll off the VT), OpenCode's own QR as fallback
+- verified in QEMU (zero keypresses): menu auto-boots -> pairing page with
+  QR + one-time link + title; pair succeeded (link from opentunnel.xyz)
+
+Known VT quirk: header text printed before the QR can scroll off the Linux
+console (clear/RIS behaviour); the footer title guarantees the caption is
+always visible.

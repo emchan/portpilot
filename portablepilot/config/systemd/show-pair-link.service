@@ -1,11 +1,13 @@
 [Unit]
 Description=Show OpenCode pairing link (QR) on tty1
-After=getty.target opencode-pair.service network-online.target
-Wants=network-online.target
+# Start right after getty so the pairing page replaces the login prompt at boot;
+# the script polls for the link while opencode-pair is still running.
+After=getty.target
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/portablepilot-show-link
+Environment=LANG=C.UTF-8
 StandardInput=null
 RemainAfterExit=yes
 

@@ -149,6 +149,10 @@ configure_lb() {
     if [ -f "$theme/live.cfg.in" ]; then
       sed -i 's/boot=live/boot=casper/g' "$theme/live.cfg.in"
     fi
+    # Auto-boot the menu (default: timeout0 = wait forever for a keypress)
+    if [ -f "$theme/isolinux.cfg" ]; then
+      sed -i 's/^timeout .*/timeout 50/' "$theme/isolinux.cfg"
+    fi
   fi
 
   # Work around apt GPG/keyring issues in some container/VM environments
